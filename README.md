@@ -1,6 +1,10 @@
 # sorter
 
-Zig 版文件分类器。核心逻辑位于 `sorter/` 下，作为库供 UI 和 CLI 共用；`ui/` 是基于 dvui 的桌面界面。
+Zig 版文件分类器，常用于将blender的渲染结果分类到不同的文件夹中。核心逻辑位于 `sorter/` 下，作为库供 UI 和 CLI 共用；`ui/` 是基于 dvui 的桌面界面。
+
+![preset](docs/preset.png)
+![run](docs/run.png)
+
 
 ## 功能
 
