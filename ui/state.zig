@@ -113,7 +113,6 @@ const RunContext = struct {
     stop: *std.atomic.Value(bool),
     output_choice: *std.atomic.Value(usize),
     started_ns: i96,
-    preset_name: []u8,
     interval_ns: i96 = sorter.default_interval.nanoseconds,
 };
 
@@ -123,32 +122,43 @@ pub const RunStatus = enum {
     stopping,
 };
 
-pub const RunState = struct {
-    status: RunStatus = .idle,
+pub const max_runs = 6;
+
+/// A single watcher instance.  Each one owns its own worker thread, output
+/// list, statistics and log buffer, so several presets can run concurrently.
+/// Instances are heap allocated to keep the atomics referenced by the worker
+/// stable even when the run list grows.
+pub const RunInstance = struct {
+    id: usize,
+    status: RunStatus = .running,
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     shared: ?*Shared = null,
     stats: sorter.SortStats = .{},
     scans: usize = 0,
-    selected_name: std.ArrayList(u8) = .empty,
-    running_name: std.ArrayList(u8) = .empty,
+    preset_name: std.ArrayList(u8) = .empty,
     summary_work: std.ArrayList(u8) = .empty,
     summary_save: std.ArrayList(u8) = .empty,
     summary_prefix: std.ArrayList(u8) = .empty,
     summary_suffix: std.ArrayList(u8) = .empty,
     summary_ok: bool = false,
-    /// Output directories for the selected/running preset. Index 0 is default.
+    /// Output directories for this run. Index 0 is default.
     output_dirs: std.ArrayList([]u8) = .empty,
     selected_output: usize = 0,
     output_choice: std.atomic.Value(usize) = .init(0),
+    logs: std.ArrayList(LogEntry) = .empty,
+    log_serial: u64 = 0,
     auto_scroll: bool = true,
     log_scroll: dvui.ScrollInfo = .{},
     last_log_serial: u64 = 0,
     display_scanned: f32 = 0,
     display_moved: f32 = 0,
     display_failed: f32 = 0,
+    /// Set when the user closes the instance; it is removed once the worker
+    /// has finished.
+    closing: bool = false,
 
-    pub fn deinit(self: *RunState, gpa: std.mem.Allocator, io: std.Io) void {
+    pub fn deinit(self: *RunInstance, gpa: std.mem.Allocator, io: std.Io) void {
         if (self.thread) |thread| {
             self.stop.store(true, .release);
             thread.join();
@@ -162,23 +172,59 @@ pub const RunState = struct {
             gpa.destroy(shared);
             self.shared = null;
         }
-        self.selected_name.deinit(gpa);
-        self.running_name.deinit(gpa);
+        self.preset_name.deinit(gpa);
         self.summary_work.deinit(gpa);
         self.summary_save.deinit(gpa);
         self.summary_prefix.deinit(gpa);
         self.summary_suffix.deinit(gpa);
         for (self.output_dirs.items) |dir| gpa.free(dir);
         self.output_dirs.deinit(gpa);
+        for (self.logs.items) |entry| gpa.free(entry.message);
+        self.logs.deinit(gpa);
     }
 
-    pub fn updateDisplay(self: *RunState) void {
+    pub fn updateDisplay(self: *RunInstance) void {
         const dt = dvui.secondsSinceLastFrame();
         var animating = false;
         animating = approach(&self.display_scanned, @floatFromInt(self.stats.scanned), dt) or animating;
         animating = approach(&self.display_moved, @floatFromInt(self.stats.moved), dt) or animating;
         animating = approach(&self.display_failed, @floatFromInt(self.stats.failed), dt) or animating;
         if (animating) dvui.refresh(null, @src(), null);
+    }
+
+    pub fn requestStop(self: *RunInstance) void {
+        if (self.status != .running) return;
+        self.stop.store(true, .release);
+        self.status = .stopping;
+    }
+
+    fn resetDisplay(self: *RunInstance) void {
+        self.display_scanned = @floatFromInt(self.stats.scanned);
+        self.display_moved = @floatFromInt(self.stats.moved);
+        self.display_failed = @floatFromInt(self.stats.failed);
+    }
+};
+
+/// Configuration selected on the run page for the *next* instance.  The
+/// already running instances keep their own snapshots.
+pub const PendingRun = struct {
+    preset_name: std.ArrayList(u8) = .empty,
+    output_dirs: std.ArrayList([]u8) = .empty,
+    selected_output: usize = 0,
+    summary_work: std.ArrayList(u8) = .empty,
+    summary_save: std.ArrayList(u8) = .empty,
+    summary_prefix: std.ArrayList(u8) = .empty,
+    summary_suffix: std.ArrayList(u8) = .empty,
+    summary_ok: bool = false,
+
+    pub fn deinit(self: *PendingRun, gpa: std.mem.Allocator) void {
+        self.preset_name.deinit(gpa);
+        for (self.output_dirs.items) |dir| gpa.free(dir);
+        self.output_dirs.deinit(gpa);
+        self.summary_work.deinit(gpa);
+        self.summary_save.deinit(gpa);
+        self.summary_prefix.deinit(gpa);
+        self.summary_suffix.deinit(gpa);
     }
 };
 
@@ -201,9 +247,12 @@ pub const State = struct {
     editor_serial: usize = 1,
     presets: ?[][]u8 = null,
     editor: Editor = .{},
-    run: RunState = .{},
-    logs: std.ArrayList(LogEntry) = .empty,
-    log_serial: u64 = 0,
+    runs: std.ArrayList(*RunInstance) = .empty,
+    active_run: ?*RunInstance = null,
+    next_run_id: usize = 1,
+    runs_scroll: dvui.ScrollInfo = .{},
+    runs_scroll_to_active: bool = false,
+    pending: PendingRun = .{},
     toast_serial: usize = 0,
 
     pub const max_logs = 50;
@@ -232,13 +281,84 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
-        self.run.deinit(self.gpa, self.io);
+        // Signal every worker first so their sleeps end in parallel, then join.
+        for (self.runs.items) |run| run.stop.store(true, .release);
+        for (self.runs.items) |run| {
+            run.deinit(self.gpa, self.io);
+            self.gpa.destroy(run);
+        }
+        self.runs.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
         self.editor.deinit(self.gpa);
         self.freePresets();
-        for (self.logs.items) |entry| self.gpa.free(entry.message);
-        self.logs.deinit(self.gpa);
         self.store.deinit();
         self.gpa.destroy(self);
+    }
+
+    pub fn runCount(self: *const State) usize {
+        return self.runs.items.len;
+    }
+
+    pub fn runningCount(self: *const State) usize {
+        var count: usize = 0;
+        for (self.runs.items) |run| {
+            if (run.status != .idle) count += 1;
+        }
+        return count;
+    }
+
+    pub fn anyRunning(self: *const State) bool {
+        return self.runningCount() > 0;
+    }
+
+    pub fn movedTotal(self: *const State) u64 {
+        var total: u64 = 0;
+        for (self.runs.items) |run| total += @intCast(run.stats.moved);
+        return total;
+    }
+
+    pub fn selectRun(self: *State, run: *RunInstance) void {
+        if (!self.hasRun(run)) return;
+        self.active_run = run;
+        self.runs_scroll_to_active = true;
+        run.resetDisplay();
+    }
+
+    pub fn activeRun(self: *const State) ?*RunInstance {
+        return self.active_run;
+    }
+
+    fn hasRun(self: *const State, target: *RunInstance) bool {
+        for (self.runs.items) |run| {
+            if (run == target) return true;
+        }
+        return false;
+    }
+
+    /// Mark an instance for closing.  The actual removal happens at the start
+    /// of the next frame so UI code can safely call this while iterating over
+    /// the run list.
+    pub fn closeRun(self: *State, run: *RunInstance) void {
+        if (!self.hasRun(run)) return;
+        run.closing = true;
+        run.requestStop();
+        // Guarantee a frame that removes the instance even if it was already
+        // stopped and no animation is running.
+        dvui.refresh(null, @src(), null);
+    }
+
+    fn removeRunAt(self: *State, index: usize) void {
+        const run = self.runs.orderedRemove(index);
+        if (self.active_run == run) {
+            self.active_run = if (self.runs.items.len == 0)
+                null
+            else
+                self.runs.items[@min(index, self.runs.items.len - 1)];
+            self.runs_scroll_to_active = true;
+            if (self.active_run) |next| next.resetDisplay();
+        }
+        run.deinit(self.gpa, self.io);
+        self.gpa.destroy(run);
     }
 
     fn initStore(gpa: std.mem.Allocator, io: std.Io) !sorter.PresetStore {
@@ -252,6 +372,7 @@ pub const State = struct {
     }
 
     pub fn setPage(self: *State, page: Page) void {
+        if (page == .run) self.runs_scroll_to_active = true;
         if (self.page == page) return;
         self.page = page;
         self.page_serial +%= 1;
@@ -279,8 +400,8 @@ pub const State = struct {
         const preset_names = try self.store.list(self.gpa);
         self.freePresets();
         self.presets = preset_names;
-        self.syncRunSelection();
-        self.loadRunSummary();
+        self.syncPendingSelection();
+        self.loadPendingSummary();
     }
 
     pub fn selectPreset(self: *State, index: usize) void {
@@ -299,7 +420,7 @@ pub const State = struct {
             return;
         };
         self.editor_serial +%= 1;
-        if (self.run.status == .idle) self.setRunPreset(name);
+        self.setPendingPreset(name);
     }
 
     /// Import a JSON configuration (including the legacy Go format) and save
@@ -321,7 +442,7 @@ pub const State = struct {
 
         self.editor.loadFromConfig(self.gpa, name, &config) catch {};
         self.editor_serial +%= 1;
-        if (self.run.status == .idle) self.setRunPreset(name);
+        self.setPendingPreset(name);
 
         self.refreshPresets() catch |err| {
             self.toastFmt("已导入预设「{s}」，但刷新列表失败：{s}", .{ name, describeError(err) });
@@ -382,21 +503,21 @@ pub const State = struct {
         self.editor.prefix.appendSlice(self.gpa, "nv20") catch {};
         self.editor.suffix.appendSlice(self.gpa, ".png") catch {};
         self.editor_serial +%= 1;
-        self.syncRunSelection();
+        self.syncPendingSelection();
     }
 
-    pub fn setRunPreset(self: *State, name: []const u8) void {
-        // The running worker owns a snapshot of the preset; changing the
-        // selection mid-run would make the run page and the worker disagree.
-        if (self.run.status != .idle) return;
-        self.run.selected_name.clearRetainingCapacity();
-        self.run.selected_name.appendSlice(self.gpa, name) catch {};
-        self.loadRunSummary();
+    /// Choose the preset for the next run.  Running instances keep their own
+    /// snapshot, so this never interferes with them.
+    pub fn setPendingPreset(self: *State, name: []const u8) void {
+        self.pending.preset_name.clearRetainingCapacity();
+        self.pending.preset_name.appendSlice(self.gpa, name) catch {};
+        self.loadPendingSummary();
     }
 
-    /// Replace the run page's output list with one built from `config`.
-    /// `preferred` is kept when still in range; otherwise index 0 is selected.
-    fn rebuildRunOutputs(self: *State, config: *const sorter.Config, preferred: usize) !void {
+    /// Replace the run page's pending output list with one built from
+    /// `config`.  `preferred` is kept when still in range; otherwise index 0
+    /// is selected.
+    fn rebuildPendingOutputs(self: *State, config: *const sorter.Config, preferred: usize) !void {
         var fresh: std.ArrayList([]u8) = .empty;
         errdefer {
             for (fresh.items) |dir| self.gpa.free(dir);
@@ -417,64 +538,80 @@ pub const State = struct {
             };
         }
 
-        for (self.run.output_dirs.items) |dir| self.gpa.free(dir);
-        self.run.output_dirs.deinit(self.gpa);
-        self.run.output_dirs = fresh;
-        self.run.selected_output = if (preferred < fresh.items.len) preferred else 0;
-        self.run.output_choice.store(self.run.selected_output, .release);
+        for (self.pending.output_dirs.items) |dir| self.gpa.free(dir);
+        self.pending.output_dirs.deinit(self.gpa);
+        self.pending.output_dirs = fresh;
+        self.pending.selected_output = if (preferred < fresh.items.len) preferred else 0;
     }
 
-    fn currentOutput(self: *const State, config: *const sorter.Config) []const u8 {
-        if (self.run.selected_output < self.run.output_dirs.items.len) {
-            return self.run.output_dirs.items[self.run.selected_output];
+    fn pendingOutput(self: *const State, config: *const sorter.Config) []const u8 {
+        if (self.pending.selected_output < self.pending.output_dirs.items.len) {
+            return self.pending.output_dirs.items[self.pending.selected_output];
         }
         return config.save_dir;
     }
 
-    /// Switch the output directory used by the current (or next) run.
-    pub fn setRunOutput(self: *State, index: usize) void {
-        if (index >= self.run.output_dirs.items.len) return;
-        self.run.selected_output = index;
-        self.run.output_choice.store(index, .release);
+    /// Switch the output directory used by the next run.
+    pub fn setPendingOutput(self: *State, index: usize) void {
+        if (index >= self.pending.output_dirs.items.len) return;
+        self.pending.selected_output = index;
 
-        self.run.summary_save.clearRetainingCapacity();
-        self.run.summary_save.appendSlice(self.gpa, self.run.output_dirs.items[index]) catch {};
+        self.pending.summary_save.clearRetainingCapacity();
+        self.pending.summary_save.appendSlice(self.gpa, self.pending.output_dirs.items[index]) catch {};
     }
 
-    fn loadRunSummary(self: *State) void {
-        const run = &self.run;
-        run.summary_work.clearRetainingCapacity();
-        run.summary_save.clearRetainingCapacity();
-        run.summary_prefix.clearRetainingCapacity();
-        run.summary_suffix.clearRetainingCapacity();
-        run.summary_ok = false;
+    /// Switch the output directory of the currently managed instance.  The
+    /// worker picks the new index up before its next scan.
+    pub fn setRunOutput(self: *State, index: usize) void {
+        const run = self.active_run orelse {
+            self.setPendingOutput(index);
+            return;
+        };
+        if (index >= run.output_dirs.items.len) return;
+        run.selected_output = index;
+        run.output_choice.store(index, .release);
 
-        const name = std.mem.trim(u8, run.selected_name.items, " \t\r\n");
-        if (name.len == 0 or !self.hasPreset(name)) return;
+        run.summary_save.clearRetainingCapacity();
+        run.summary_save.appendSlice(self.gpa, run.output_dirs.items[index]) catch {};
+    }
+
+    fn loadPendingSummary(self: *State) void {
+        const pending = &self.pending;
+        pending.summary_work.clearRetainingCapacity();
+        pending.summary_save.clearRetainingCapacity();
+        pending.summary_prefix.clearRetainingCapacity();
+        pending.summary_suffix.clearRetainingCapacity();
+        pending.summary_ok = false;
+
+        const name = std.mem.trim(u8, pending.preset_name.items, " \t\r\n");
+        if (name.len == 0 or !self.hasPreset(name)) {
+            for (pending.output_dirs.items) |dir| self.gpa.free(dir);
+            pending.output_dirs.clearRetainingCapacity();
+            pending.selected_output = 0;
+            return;
+        }
 
         var config = self.store.load(name) catch return;
         defer config.deinit();
 
-        if (run.status == .idle) {
-            self.rebuildRunOutputs(&config, 0) catch {};
-        }
+        self.rebuildPendingOutputs(&config, pending.selected_output) catch {};
 
-        run.summary_work.appendSlice(self.gpa, config.work_dir) catch return;
-        run.summary_save.appendSlice(self.gpa, self.currentOutput(&config)) catch return;
-        run.summary_prefix.appendSlice(self.gpa, config.prefix) catch return;
-        run.summary_suffix.appendSlice(self.gpa, config.suffix) catch return;
-        run.summary_ok = true;
+        pending.summary_work.appendSlice(self.gpa, config.work_dir) catch return;
+        pending.summary_save.appendSlice(self.gpa, self.pendingOutput(&config)) catch return;
+        pending.summary_prefix.appendSlice(self.gpa, config.prefix) catch return;
+        pending.summary_suffix.appendSlice(self.gpa, config.suffix) catch return;
+        pending.summary_ok = true;
     }
 
-    fn syncRunSelection(self: *State) void {
+    fn syncPendingSelection(self: *State) void {
         const list = self.names();
         if (list.len == 0) {
-            self.run.selected_name.clearRetainingCapacity();
-            self.loadRunSummary();
+            self.pending.preset_name.clearRetainingCapacity();
+            self.loadPendingSummary();
             return;
         }
-        if (self.run.selected_name.items.len == 0 or !self.hasPreset(self.run.selected_name.items)) {
-            self.setRunPreset(list[0]);
+        if (self.pending.preset_name.items.len == 0 or !self.hasPreset(self.pending.preset_name.items)) {
+            self.setPendingPreset(list[0]);
         }
     }
 
@@ -511,7 +648,7 @@ pub const State = struct {
         editor.dirty = false;
         editor.confirm_delete_until_ns = 0;
 
-        if (self.run.status == .idle) self.setRunPreset(editor.name.items);
+        self.setPendingPreset(editor.name.items);
         self.refreshPresets() catch |err| {
             self.toastFmt("预设已保存，但刷新列表失败：{s}", .{describeError(err)});
         };
@@ -578,7 +715,7 @@ pub const State = struct {
             return;
         };
         self.editor_serial +%= 1;
-        if (self.run.status == .idle) self.setRunPreset(copy_name);
+        self.setPendingPreset(copy_name);
 
         self.toastFmt("已从「{s}」创建预设「{s}」", .{ source, copy_name });
     }
@@ -649,96 +786,123 @@ pub const State = struct {
     }
 
     pub fn startRun(self: *State) !void {
-        if (self.run.status != .idle) return error.AlreadyRunning;
-        const name = std.mem.trim(u8, self.run.selected_name.items, " \t\r\n");
+        if (self.runs.items.len >= max_runs) return error.TooManyRuns;
+        const name = std.mem.trim(u8, self.pending.preset_name.items, " \t\r\n");
         if (name.len == 0) return error.NoPresetSelected;
         if (!self.hasPreset(name)) return error.PresetNotFound;
 
         var config = try self.store.load(name);
-        errdefer config.deinit();
+        var config_moved = false;
+        defer if (!config_moved) config.deinit();
 
-        try self.rebuildRunOutputs(&config, self.run.selected_output);
-        self.run.summary_save.clearRetainingCapacity();
-        self.run.summary_save.appendSlice(self.gpa, self.currentOutput(&config)) catch {};
+        const run = try createRunInstance(
+            self.gpa,
+            self.io,
+            self.next_run_id,
+            name,
+            &config,
+            self.pending.selected_output,
+        );
+        errdefer {
+            run.deinit(self.gpa, self.io);
+            self.gpa.destroy(run);
+        }
 
         const shared = try self.gpa.create(Shared);
         errdefer self.gpa.destroy(shared);
         shared.* = .{};
 
-        const preset_copy = try self.gpa.dupe(u8, name);
-        errdefer self.gpa.free(preset_copy);
-
         const ctx = try self.gpa.create(RunContext);
         errdefer self.gpa.destroy(ctx);
 
-        self.run.stop.store(false, .release);
         ctx.* = .{
             .gpa = self.gpa,
             .io = self.io,
             .config = config,
             .shared = shared,
-            .stop = &self.run.stop,
-            .output_choice = &self.run.output_choice,
+            .stop = &run.stop,
+            .output_choice = &run.output_choice,
             .started_ns = std.Io.Clock.real.now(self.io).nanoseconds,
-            .preset_name = preset_copy,
         };
+        // The worker now owns the configuration.
+        config_moved = true;
+        errdefer ctx.config.deinit();
 
-        self.run.thread = try std.Thread.spawn(.{}, workerMain, .{ctx});
-        self.run.shared = shared;
-        self.run.status = .running;
-        self.run.stats = .{};
-        self.run.scans = 0;
-        self.run.display_scanned = 0;
-        self.run.display_moved = 0;
-        self.run.display_failed = 0;
-        self.run.running_name.clearRetainingCapacity();
-        self.run.running_name.appendSlice(self.gpa, name) catch {};
+        try self.runs.ensureUnusedCapacity(self.gpa, 1);
+        run.thread = try std.Thread.spawn(.{}, workerMain, .{ctx});
+        run.shared = shared;
+        run.status = .running;
+        self.runs.appendAssumeCapacity(run);
+        self.active_run = run;
+        self.runs_scroll_to_active = true;
+        self.next_run_id += 1;
+        dvui.refresh(null, @src(), null);
     }
 
     pub fn requestStop(self: *State) void {
-        if (self.run.status != .running) return;
-        self.run.stop.store(true, .release);
-        self.run.status = .stopping;
+        const run = self.active_run orelse return;
+        run.requestStop();
     }
 
     pub fn clearLogs(self: *State) void {
-        for (self.logs.items) |entry| self.gpa.free(entry.message);
-        self.logs.clearRetainingCapacity();
-        self.run.last_log_serial = self.log_serial;
-        self.run.log_scroll = .{};
+        const run = self.active_run orelse return;
+        for (run.logs.items) |entry| self.gpa.free(entry.message);
+        run.logs.clearRetainingCapacity();
+        run.last_log_serial = run.log_serial;
+        run.log_scroll = .{};
     }
 
     pub fn update(self: *State) void {
-        self.updateRun();
-        self.run.updateDisplay();
+        self.updateRuns();
+        if (self.active_run) |run| {
+            if (run.status != .idle) run.updateDisplay();
+        }
     }
 
-    fn updateRun(self: *State) void {
-        const shared = self.run.shared orelse return;
+    fn updateRuns(self: *State) void {
+        var index: usize = 0;
+        while (index < self.runs.items.len) {
+            const run = self.runs.items[index];
+            self.pollRun(run);
+            if (run.status == .idle and run.closing) {
+                self.removeRunAt(index);
+                continue;
+            }
+            index += 1;
+        }
+
+        if (self.active_run == null and self.runs.items.len > 0) {
+            self.active_run = self.runs.items[0];
+            self.active_run.?.resetDisplay();
+        }
+    }
+
+    fn pollRun(self: *State, run: *RunInstance) void {
+        const shared = run.shared orelse return;
 
         shared.mutex.lockUncancelable(self.io);
         const incoming = shared.logs.items.len;
         for (shared.logs.items) |entry| {
-            self.logs.append(self.gpa, entry) catch self.gpa.free(entry.message);
+            run.logs.append(self.gpa, entry) catch self.gpa.free(entry.message);
         }
         shared.logs.clearRetainingCapacity();
-        self.run.stats = shared.total;
-        self.run.scans = shared.scans;
+        run.stats = shared.total;
+        run.scans = shared.scans;
         const finished = shared.finished;
         shared.mutex.unlock(self.io);
 
-        if (incoming > 0) self.log_serial +%= incoming;
-        while (self.logs.items.len > max_logs) {
-            const old = self.logs.orderedRemove(0);
+        if (incoming > 0) run.log_serial +%= incoming;
+        while (run.logs.items.len > max_logs) {
+            const old = run.logs.orderedRemove(0);
             self.gpa.free(old.message);
         }
 
         if (finished) {
-            if (self.run.thread) |thread| {
+            if (run.thread) |thread| {
                 thread.join();
-                self.run.thread = null;
+                run.thread = null;
             }
-            self.run.shared = null;
+            run.shared = null;
 
             // The worker is gone, so release the log queue's retained capacity
             // before destroying the shared state.
@@ -748,8 +912,9 @@ pub const State = struct {
             shared.mutex.unlock(self.io);
 
             self.gpa.destroy(shared);
-            self.run.status = .idle;
-            self.run.stop.store(false, .release);
+            run.status = .idle;
+            run.stop.store(false, .release);
+            run.resetDisplay();
         }
     }
 
@@ -765,6 +930,43 @@ pub const State = struct {
     }
 };
 
+fn createRunInstance(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    id: usize,
+    name: []const u8,
+    config: *const sorter.Config,
+    preferred_output: usize,
+) !*RunInstance {
+    const run = try gpa.create(RunInstance);
+    errdefer gpa.destroy(run);
+    run.* = .{ .id = id };
+    errdefer run.deinit(gpa, io);
+
+    try run.preset_name.appendSlice(gpa, name);
+    try run.summary_work.appendSlice(gpa, config.work_dir);
+    try run.summary_prefix.appendSlice(gpa, config.prefix);
+    try run.summary_suffix.appendSlice(gpa, config.suffix);
+
+    try appendOutput(gpa, &run.output_dirs, config.save_dir);
+    for (config.extra_save_dirs) |dir| {
+        try appendOutput(gpa, &run.output_dirs, dir);
+    }
+
+    const index = if (preferred_output < run.output_dirs.items.len) preferred_output else 0;
+    run.selected_output = index;
+    run.output_choice.store(index, .release);
+    try run.summary_save.appendSlice(gpa, run.output_dirs.items[index]);
+    run.summary_ok = true;
+    return run;
+}
+
+fn appendOutput(gpa: std.mem.Allocator, list: *std.ArrayList([]u8), path: []const u8) !void {
+    const copy = try gpa.dupe(u8, path);
+    errdefer gpa.free(copy);
+    try list.append(gpa, copy);
+}
+
 fn workerMain(ctx: *RunContext) void {
     const gpa = ctx.gpa;
     const io = ctx.io;
@@ -772,7 +974,6 @@ fn workerMain(ctx: *RunContext) void {
     defer {
         signalFinished(ctx);
         ctx.config.deinit();
-        gpa.free(ctx.preset_name);
         gpa.destroy(ctx);
     }
 
@@ -888,7 +1089,7 @@ pub fn describeError(err: anyerror) []const u8 {
         error.UserConfigDirUnavailable => "无法确定预设目录",
         error.NoPresetSelected => "请先选择一个预设",
         error.PresetNotFound => "预设不存在，请刷新列表",
-        error.AlreadyRunning => "已经在运行中",
+        error.TooManyRuns => "同时管理的实例已达上限（6 个），请先关闭一个",
         error.AccessDenied => "没有访问权限",
         error.FileNotFound => "文件或目录不存在",
         error.IsDir => "请拖入 JSON 文件，而不是文件夹",

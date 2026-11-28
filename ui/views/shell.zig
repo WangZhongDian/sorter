@@ -23,11 +23,20 @@ pub fn drawSidebar(state: *st_mod.State) void {
     dvui.labelNoFmt(@src(), "导航", .{}, .{
         .font = comp.smallFont().withWeight(.bold),
         .color_text = .{ .color = theme.colors.faint },
-        .margin = .{ .y = 26, .h = 8 },
+        .margin = .{ .y = 18, .h = 6 },
     });
 
     navButton(@src(), state, .presets, "预设管理", dvui.entypo.folder);
-    navButton(@src(), state, .run, "运行", dvui.entypo.controller_play);
+    {
+        var label_buf: [48]u8 = undefined;
+        const count = state.runCount();
+        const label = if (count > 0)
+            std.fmt.bufPrint(&label_buf, "运行  ·  {d}", .{count}) catch "运行"
+        else
+            "运行";
+        navButton(@src(), state, .run, label, dvui.entypo.controller_play);
+    }
+    drawRunChildren(state);
 
     _ = dvui.spacer(@src(), .{ .expand = .vertical });
 
@@ -36,7 +45,7 @@ pub fn drawSidebar(state: *st_mod.State) void {
     dvui.labelNoFmt(@src(), "预设目录", .{}, .{
         .font = comp.smallFont().withWeight(.bold),
         .color_text = .{ .color = theme.colors.faint },
-        .margin = .{ .y = 14, .h = 4 },
+        .margin = .{ .y = 10, .h = 4 },
     });
 
     {
@@ -52,11 +61,13 @@ pub fn drawSidebar(state: *st_mod.State) void {
         });
     }
 
-    dvui.labelNoFmt(@src(), "sorter 0.1.0", .{}, .{
-        .font = comp.smallFont(),
-        .color_text = .{ .color = theme.colors.faint },
-        .margin = .{ .y = 10 },
-    });
+    if (state.runCount() < 5) {
+        dvui.labelNoFmt(@src(), "sorter 0.1.0", .{}, .{
+            .font = comp.smallFont(),
+            .color_text = .{ .color = theme.colors.faint },
+            .margin = .{ .y = 6 },
+        });
+    }
 }
 
 pub fn drawHeader(state: *st_mod.State) void {
@@ -94,7 +105,7 @@ pub fn drawHeader(state: *st_mod.State) void {
         });
     }
 
-    if (state.run.status != .idle and state.page == .presets) {
+    if (state.anyRunning() and state.page == .presets) {
         var badge = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .background = true,
             .color_fill = .{ .color = theme.colors.accent_faint },
@@ -113,7 +124,13 @@ pub fn drawHeader(state: *st_mod.State) void {
             .margin = .{ .w = 7 },
             .gravity_y = 0.5,
         });
-        dvui.labelNoFmt(@src(), "后台运行中", .{}, .{
+        var label_buf: [48]u8 = undefined;
+        const count = state.runningCount();
+        const label = if (count > 1)
+            std.fmt.bufPrint(&label_buf, "后台运行中 · {d}", .{count}) catch "后台运行中"
+        else
+            "后台运行中";
+        dvui.labelNoFmt(@src(), label, .{}, .{
             .font = comp.smallFont().withWeight(.bold),
             .color_text = .{ .color = theme.colors.accent },
             .margin = .{},
@@ -205,10 +222,19 @@ fn drawRunStatus(state: *st_mod.State) void {
         .border = .all(1),
         .color_border = .{ .color = theme.colors.border_soft },
         .corners = .round(14),
-        .padding = .all(13),
+        .padding = .all(10),
         .margin = .{ .h = 14 },
     });
     defer card.deinit();
+
+    const running = state.runningCount();
+    const count = state.runCount();
+    const stopping = blk: {
+        for (state.runs.items) |run| {
+            if (run.status == .stopping) break :blk true;
+        }
+        break :blk false;
+    };
 
     {
         var head = dvui.box(@src(), .{ .dir = .horizontal }, .{
@@ -216,51 +242,76 @@ fn drawRunStatus(state: *st_mod.State) void {
         });
         defer head.deinit();
 
-        if (state.run.status == .idle) {
-            comp.dot(@src(), theme.colors.green, 8);
+        if (running == 0) {
+            comp.dot(@src(), if (count > 0) theme.colors.faint else theme.colors.green, 8);
         } else {
             dvui.spinner(@src(), .{
                 .min_size_content = .{ .w = 13, .h = 13 },
                 .max_size_content = .{ .w = 13, .h = 13 },
-                .color_text = .{ .color = if (state.run.status == .stopping) theme.colors.amber else theme.colors.accent },
+                .color_text = .{ .color = if (stopping) theme.colors.amber else theme.colors.accent },
                 .margin = .{ .w = 8 },
                 .gravity_y = 0.5,
             });
         }
 
-        const status_label = switch (state.run.status) {
-            .idle => "空闲",
-            .running => "运行中",
-            .stopping => "正在停止",
-        };
-        const status_color = switch (state.run.status) {
-            .idle => theme.colors.muted,
-            .running => theme.colors.green,
-            .stopping => theme.colors.amber,
-        };
+        const status_label = if (running == 0)
+            if (count > 0) "已停止" else "空闲"
+        else if (stopping)
+            "正在停止"
+        else if (running > 1)
+            "多个实例运行中"
+        else
+            "运行中";
+        const status_color = if (running == 0)
+            theme.colors.muted
+        else if (stopping)
+            theme.colors.amber
+        else
+            theme.colors.green;
         dvui.labelNoFmt(@src(), status_label, .{}, .{
             .font = comp.smallFont().withWeight(.bold),
             .color_text = .{ .color = status_color },
             .gravity_y = 0.5,
             .margin = .{},
         });
+
+        _ = dvui.spacer(@src(), .{ .expand = .horizontal });
+
+        if (count > 1) {
+            var count_buf: [32]u8 = undefined;
+            const count_label = std.fmt.bufPrint(&count_buf, "{d} / {d}", .{ running, count }) catch "";
+            dvui.labelNoFmt(@src(), count_label, .{}, .{
+                .font = comp.smallFont(),
+                .color_text = .{ .color = theme.colors.faint },
+                .gravity_y = 0.5,
+                .margin = .{},
+            });
+        }
     }
 
-    const detail = if (state.run.status != .idle and state.run.running_name.items.len > 0)
-        state.run.running_name.items
-    else if (state.run.selected_name.items.len > 0)
-        state.run.selected_name.items
+    var detail_buf: [64]u8 = undefined;
+    const detail = if (state.activeRun()) |run| blk: {
+        var name_buf: [48]u8 = undefined;
+        const name_text = comp.shortenPath(&name_buf, run.preset_name.items, 34);
+        break :blk std.fmt.bufPrint(&detail_buf, "{s} · #{d}", .{ name_text, run.id }) catch name_text;
+    } else if (state.pending.preset_name.items.len > 0)
+        comp.shortenPath(&detail_buf, state.pending.preset_name.items, 46)
     else
         "未选择预设";
 
     dvui.labelNoFmt(@src(), detail, .{}, .{
         .font = comp.smallFont(),
         .color_text = .{ .color = theme.colors.text },
-        .margin = .{ .y = 8 },
+        .margin = .{ .y = 3 },
     });
 
-    if (state.run.status != .idle) {
-        dvui.label(@src(), "已移动 {d} 个文件", .{state.run.stats.moved}, .{
+    if (count > 0) {
+        var moved_buf: [64]u8 = undefined;
+        const moved_text = std.fmt.bufPrint(&moved_buf, "{d} 个实例 · 已移动 {d} 个文件", .{
+            count,
+            state.movedTotal(),
+        }) catch "";
+        dvui.labelNoFmt(@src(), moved_text, .{}, .{
             .font = comp.smallFont(),
             .color_text = .{ .color = theme.colors.muted },
             .margin = .{},
@@ -271,5 +322,127 @@ fn drawRunStatus(state: *st_mod.State) void {
             .color_text = .{ .color = theme.colors.faint },
             .margin = .{},
         });
+    }
+}
+
+fn drawRunChildren(state: *st_mod.State) void {
+    if (state.runCount() == 0) return;
+
+    var list = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .expand = .horizontal,
+        .margin = .{ .x = 20, .y = 2 },
+    });
+    defer list.deinit();
+
+    for (state.runs.items) |run| {
+        drawRunChild(state, run);
+    }
+}
+
+fn drawRunChild(state: *st_mod.State, run: *st_mod.RunInstance) void {
+    const active = state.activeRun() == run;
+
+    var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .expand = .horizontal,
+        .id_extra = run.id * 29 + 5,
+        .padding = .{ .x = 7, .y = 2, .w = 3, .h = 2 },
+        .margin = .{},
+        .background = true,
+        .color_fill = .{ .color = if (active) theme.colors.accent_faint else theme.colors.sidebar },
+        .border = .all(1),
+        .color_border = .{ .color = if (active) theme.colors.accent_soft else theme.colors.border_soft },
+        .corners = .round(8),
+    });
+    defer row.deinit();
+
+    {
+        var bw: dvui.ButtonWidget = undefined;
+        bw.init(@src(), .{}, .{
+            .id_extra = run.id * 29 + 6,
+            .expand = .horizontal,
+            .padding = .{},
+            .margin = .{},
+            .border = .{},
+            .background = false,
+            .style = .control,
+        });
+        bw.processEvents();
+        bw.drawBackground();
+
+        {
+            var content = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                .expand = .horizontal,
+                .gravity_y = 0.5,
+            });
+            defer content.deinit();
+
+            if (run.status == .running or run.status == .stopping) {
+                dvui.spinner(@src(), .{
+                    .min_size_content = .{ .w = 9, .h = 9 },
+                    .max_size_content = .{ .w = 9, .h = 9 },
+                    .color_text = .{ .color = if (run.status == .stopping) theme.colors.amber else theme.colors.cyan },
+                    .margin = .{ .w = 7 },
+                    .gravity_y = 0.5,
+                });
+            } else {
+                var dot_box = dvui.box(@src(), .{}, .{
+                    .margin = .{ .w = 7 },
+                    .gravity_y = 0.5,
+                });
+                defer dot_box.deinit();
+                comp.dot(@src(), theme.colors.faint, 7);
+            }
+
+            var name_buf: [40]u8 = undefined;
+            const name_text = comp.shortenPath(&name_buf, run.preset_name.items, 28);
+            dvui.labelNoFmt(@src(), name_text, .{}, .{
+                .font = comp.smallFont(),
+                .color_text = .{ .color = if (active) theme.colors.text else theme.colors.muted },
+                .expand = .horizontal,
+                .margin = .{},
+                .gravity_y = 0.5,
+            });
+
+            var id_buf: [16]u8 = undefined;
+            const id_text = std.fmt.bufPrint(&id_buf, "#{d}", .{run.id}) catch "";
+            dvui.labelNoFmt(@src(), id_text, .{}, .{
+                .font = dvui.Font.theme(.mono).withSize(8),
+                .color_text = .{ .color = theme.colors.faint },
+                .margin = .{ .x = 4 },
+                .gravity_y = 0.5,
+            });
+        }
+
+        const clicked = bw.clicked();
+        bw.drawFocus();
+        bw.deinit();
+        if (clicked) {
+            state.selectRun(run);
+            state.setPage(.run);
+        }
+    }
+
+    if (run.closing) {
+        dvui.spinner(@src(), .{
+            .min_size_content = .{ .w = 9, .h = 9 },
+            .max_size_content = .{ .w = 9, .h = 9 },
+            .color_text = .{ .color = theme.colors.amber },
+            .margin = .{ .x = 6 },
+            .gravity_y = 0.5,
+        });
+    } else if (dvui.buttonIcon(@src(), if (run.status == .idle) "关闭实例" else "停止并关闭实例", dvui.entypo.cross, .{}, .{}, .{
+        .min_size_content = .{ .w = 11, .h = 11 },
+        .max_size_content = .{ .w = 11, .h = 11 },
+        .padding = .all(5),
+        .margin = .{ .x = 6 },
+        .corners = .round(7),
+        .background = true,
+        .color_fill = .{ .color = dvui.Color.transparent },
+        .color_border = .{ .color = dvui.Color.transparent },
+        .border = .all(0),
+        .color_text = .{ .color = theme.colors.muted },
+        .gravity_y = 0.5,
+    })) {
+        state.closeRun(run);
     }
 }
