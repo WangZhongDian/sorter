@@ -3,6 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const windows_console = b.option(
+        bool,
+        "windows-console",
+        "Keep the terminal window for Windows UI builds (useful for debugging)",
+    ) orelse false;
 
     const dvui_dep = b.dependency("dvui", .{ .target = target, .optimize = optimize, .backend = .sdl3 });
 
@@ -17,6 +22,18 @@ pub fn build(b: *std.Build) void {
     });
 
     b.installArtifact(app_exe);
+
+    if (target.result.os.tag == .windows) {
+        // GUI executable: launching from Explorer does not open a console.
+        if (!windows_console) app_exe.subsystem = .windows;
+
+        // Explorer/taskbar icon resource embedded in the .exe.
+        // The window icon itself is set at runtime via `StartOptions.icon`.
+        app_exe.root_module.addWin32ResourceFile(.{
+            .file = b.path("ui/windows/sorter.rc"),
+            .include_paths = &.{b.path("ui/windows")},
+        });
+    }
 
     const run_step = b.step("run", "run the app");
 

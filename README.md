@@ -159,6 +159,21 @@ zig build test     # 运行库测试
 zig build run      # 运行桌面 UI
 ```
 
+### Windows
+
+交叉编译或在本机构建 Windows 版：
+
+```bash
+zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+```
+
+- UI 可执行文件使用 Windows GUI 子系统，双击运行时不会出现命令行窗口；`sorter-cli.exe` 仍然是控制台程序。
+- 调试时如果希望保留控制台输出，加上 `-Dwindows-console=true`。
+- 应用图标分两层：
+  - 窗口标题栏、任务栏图标来自 `ui/icon.png`，通过 `@embedFile` 编译进程序，由 dvui/SDL 在运行时设置。
+  - 资源管理器中的 `.exe` 图标来自 `ui/windows/sorter.rc` 引用的 `ui/windows/sorter.ico`。
+- 替换图标时同时更新 `ui/icon.png` 和 `ui/windows/sorter.ico`；ICO 建议包含 256、128、64、48、32、16 多个尺寸。`sorter.rc` 中的 `IDI_ICON1 ICON "sorter.ico"` 保持引用文件名不变即可。
+
 ## 行为说明
 
 - 目标目录不存在时会自动创建；`work_dir` 不存在会返回 `error.WorkDirNotFound`。
@@ -171,18 +186,31 @@ zig build run      # 运行桌面 UI
 `ui/` 提供两个页面：
 
 - **预设管理**：新建、编辑、重命名、删除预设，编辑工作目录、输出目录、前缀、后缀和分类规则。
-- **运行**：选择预设后启动后台监听，实时显示扫描/移动/失败统计，并以日志形式展示每次扫描和文件移动；支持随时停止。
+- **运行**：选择预设后启动后台监听，实时显示扫描/移动/失败统计，并以日志形式展示开始监听、文件移动和错误；支持随时停止。
 
 UI 的监听线程会调用库的 `sortOnce`，每秒扫描一次；文件移动通过 `SortObserver` 实时推送到日志。界面使用自定义深色主题、圆角卡片、页面淡入、运行中的旋转指示器和流式进度条。
+
+### 从旧版 Go 配置迁移
+
+把旧版 Go 程序使用的 `config.json` 直接拖到预设管理页，界面会自动解析并保存为预设，同时载入编辑器：
+
+- 兼容 `Start` / `End` 大写字段，也兼容小写的 `start` / `end`
+- `config` 和 `rules` 两种规则数组名都能识别
+- 预设名默认取文件名，重名时自动追加 `2`、`3`……
+- 解析失败会在界面中提示原因，不会生成空预设
 
 代码结构：
 
 | 文件 | 作用 |
 | --- | --- |
 | `ui/app.zig` | 应用入口、窗口配置、页面切换动画 |
+| `ui/icon.png` | 窗口与任务栏图标（编译时嵌入） |
+| `ui/windows/sorter.rc` | Windows 可执行文件图标资源 |
+| `ui/windows/sorter.ico` | 多尺寸 Windows 图标 |
 | `ui/theme.zig` | 配色、圆角主题、中文字体加载 |
 | `ui/state.zig` | 预设编辑器状态、后台监听线程、统计与日志缓冲 |
 | `ui/components.zig` | 卡片、标签、图标按钮、脉冲动画、统计块等复用组件 |
+| `ui/drop.zig` | SDL3 文件拖放桥接与路径队列 |
 | `ui/views/shell.zig` | 侧边栏与页头 |
 | `ui/views/presets.zig` | 预设管理页 |
 | `ui/views/run.zig` | 运行页、实时统计与日志控制台 |

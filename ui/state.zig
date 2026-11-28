@@ -129,7 +129,7 @@ pub const RunState = struct {
     summary_ok: bool = false,
     auto_scroll: bool = true,
     log_scroll: dvui.ScrollInfo = .{},
-    last_log_len: usize = 0,
+    last_log_serial: u64 = 0,
     display_scanned: f32 = 0,
     display_moved: f32 = 0,
     display_failed: f32 = 0,
@@ -187,9 +187,10 @@ pub const State = struct {
     editor: Editor = .{},
     run: RunState = .{},
     logs: std.ArrayList(LogEntry) = .empty,
+    log_serial: u64 = 0,
     toast_serial: usize = 0,
 
-    const max_logs = 400;
+    pub const max_logs = 50;
     const max_queued_logs = 600;
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !*State {
@@ -283,6 +284,65 @@ pub const State = struct {
         };
         self.editor_serial +%= 1;
         if (self.run.status == .idle) self.setRunPreset(name);
+    }
+
+    /// Import a JSON configuration (including the legacy Go format) and save
+    /// it as a new preset.  The imported configuration becomes the current
+    /// editor contents so the user can review it immediately.
+    pub fn importJsonFile(self: *State, path: []const u8) !void {
+        var config = try sorter.Config.load(self.gpa, self.io, path);
+        defer config.deinit();
+
+        const name = try self.importPresetName(path);
+        defer self.gpa.free(name);
+
+        try self.store.create(name, &config);
+
+        var warning: ?[]const u8 = null;
+        config.validate() catch |err| {
+            warning = describeError(err);
+        };
+
+        self.editor.loadFromConfig(self.gpa, name, &config) catch {};
+        self.editor_serial +%= 1;
+        if (self.run.status == .idle) self.setRunPreset(name);
+
+        self.refreshPresets() catch |err| {
+            self.toastFmt("已导入预设「{s}」，但刷新列表失败：{s}", .{ name, describeError(err) });
+            return;
+        };
+
+        if (warning) |message| {
+            self.toastFmt("已导入预设「{s}」，请检查配置：{s}", .{ name, message });
+        } else {
+            self.toastFmt("已导入预设「{s}」", .{name});
+        }
+    }
+
+    fn importPresetName(self: *State, path: []const u8) ![]u8 {
+        const stem = std.fs.path.stem(std.fs.path.basename(path));
+        var base = std.mem.trim(u8, stem, " \t\r\n");
+
+        var base_ok = base.len != 0 and base.len <= 190;
+        if (base_ok) sorter.validatePresetName(base) catch {
+            base_ok = false;
+        };
+        if (!base_ok) base = "导入的预设";
+
+        var counter: usize = 1;
+        while (counter < 1000) : (counter += 1) {
+            const candidate = if (counter == 1)
+                try std.fmt.allocPrint(self.gpa, "{s}", .{base})
+            else
+                try std.fmt.allocPrint(self.gpa, "{s} {d}", .{ base, counter });
+            defer self.gpa.free(candidate);
+
+            sorter.validatePresetName(candidate) catch continue;
+            if (!try self.store.exists(candidate)) {
+                return self.gpa.dupe(u8, candidate);
+            }
+        }
+        return error.ImportNameUnavailable;
     }
 
     pub fn newPreset(self: *State) void {
@@ -471,7 +531,7 @@ pub const State = struct {
     pub fn clearLogs(self: *State) void {
         for (self.logs.items) |entry| self.gpa.free(entry.message);
         self.logs.clearRetainingCapacity();
-        self.run.last_log_len = 0;
+        self.run.last_log_serial = self.log_serial;
         self.run.log_scroll = .{};
     }
 
@@ -484,6 +544,7 @@ pub const State = struct {
         const shared = self.run.shared orelse return;
 
         shared.mutex.lockUncancelable(self.io);
+        const incoming = shared.logs.items.len;
         for (shared.logs.items) |entry| {
             self.logs.append(self.gpa, entry) catch self.gpa.free(entry.message);
         }
@@ -493,6 +554,7 @@ pub const State = struct {
         const finished = shared.finished;
         shared.mutex.unlock(self.io);
 
+        if (incoming > 0) self.log_serial +%= incoming;
         while (self.logs.items.len > max_logs) {
             const old = self.logs.orderedRemove(0);
             self.gpa.free(old.message);
@@ -533,17 +595,15 @@ fn workerMain(ctx: *RunContext) void {
         gpa.destroy(ctx);
     }
 
-    pushLog(ctx, .info, "开始运行预设「{s}」", .{ctx.preset_name});
+    pushLog(ctx, .info, "开始监听「{s}」", .{ctx.config.work_dir});
 
-    var scan_no: usize = 0;
     var moved_total: usize = 0;
 
     while (!ctx.stop.load(.acquire)) {
-        scan_no += 1;
         const stats = sorter.sortOnce(gpa, io, &ctx.config, .{
             .observer = .{ .context = ctx, .callback = onSortEvent },
         }) catch |err| {
-            pushLog(ctx, .err, "第 {d} 次扫描失败：{s}", .{ scan_no, describeError(err) });
+            pushLog(ctx, .err, "扫描失败：{s}", .{describeError(err)});
             if (!sleepInterval(ctx)) break;
             continue;
         };
@@ -554,19 +614,6 @@ fn workerMain(ctx: *RunContext) void {
             ctx.shared.total.add(stats);
             ctx.shared.scans += 1;
             ctx.shared.mutex.unlock(io);
-        }
-
-        if (stats.moved > 0) {
-            pushLog(ctx, .success, "第 {d} 次扫描：扫描 {d} 个文件，移动 {d} 个", .{
-                scan_no,
-                stats.scanned,
-                stats.moved,
-            });
-        } else {
-            pushLog(ctx, .info, "第 {d} 次扫描：扫描 {d} 个文件，无新文件", .{
-                scan_no,
-                stats.scanned,
-            });
         }
 
         if (!sleepInterval(ctx)) break;
@@ -656,6 +703,15 @@ pub fn describeError(err: anyerror) []const u8 {
         error.AlreadyRunning => "已经在运行中",
         error.AccessDenied => "没有访问权限",
         error.FileNotFound => "文件或目录不存在",
+        error.IsDir => "请拖入 JSON 文件，而不是文件夹",
+        error.StreamTooLong => "配置文件太大（上限 4 MB）",
+        error.MissingRuleStart => "旧配置的规则缺少起始编号（start / Start）",
+        error.MissingRuleEnd => "旧配置的规则缺少结束编号（end / End）",
+        error.SyntaxError => "JSON 格式错误",
+        error.UnexpectedEndOfInput => "JSON 内容不完整",
+        error.UnexpectedToken => "JSON 中有无法识别的字段或符号",
+        error.InvalidUtf8 => "文件不是有效的 UTF-8 文本",
+        error.ImportNameUnavailable => "无法生成唯一的预设名称",
         else => @errorName(err),
     };
 }

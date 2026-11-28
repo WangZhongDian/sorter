@@ -320,6 +320,15 @@ fn drawLogs(state: *st_mod.State) void {
         const count_text = std.fmt.bufPrint(&count_buf, "{d} 条", .{state.logs.items.len}) catch "";
         comp.pill(@src(), count_text, theme.colors.surface_alt, theme.colors.muted);
 
+        var limit_buf: [48]u8 = undefined;
+        const limit_text = std.fmt.bufPrint(&limit_buf, "最多保留 {d} 条", .{st_mod.State.max_logs}) catch "";
+        dvui.labelNoFmt(@src(), limit_text, .{}, .{
+            .font = comp.smallFont(),
+            .color_text = .{ .color = theme.colors.faint },
+            .margin = .{ .x = 8 },
+            .gravity_y = 0.5,
+        });
+
         _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
         _ = dvui.checkbox(@src(), &state.run.auto_scroll, "自动滚动", .{
@@ -375,7 +384,7 @@ fn drawLogs(state: *st_mod.State) void {
                 .gravity_x = 0.5,
                 .margin = .{},
             });
-            dvui.labelNoFmt(@src(), "开始运行后，移动和扫描结果会显示在这里", .{}, .{
+            dvui.labelNoFmt(@src(), "开始运行后，文件移动和错误会显示在这里", .{}, .{
                 .font = comp.smallFont(),
                 .color_text = .{ .color = theme.colors.faint },
                 .gravity_x = 0.5,
@@ -390,10 +399,10 @@ fn drawLogs(state: *st_mod.State) void {
         scroll.deinit();
     }
 
-    if (state.run.auto_scroll and state.logs.items.len != state.run.last_log_len) {
+    if (state.run.auto_scroll and state.log_serial != state.run.last_log_serial) {
         state.run.log_scroll.scrollToFraction(.vertical, 1.0);
     }
-    state.run.last_log_len = state.logs.items.len;
+    state.run.last_log_serial = state.log_serial;
 }
 
 fn drawLogRow(src: std.builtin.SourceLocation, entry: st_mod.LogEntry, index: usize) void {

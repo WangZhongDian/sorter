@@ -78,7 +78,7 @@ pub fn drawHeader(state: *st_mod.State) void {
             .run => "运行",
         };
         const subtitle = switch (state.page) {
-            .presets => "创建和编辑分类规则，保存为可复用的预设",
+            .presets => "创建和编辑分类规则，或拖入旧版 JSON 直接导入",
             .run => "实时监听工作目录，把匹配的文件移动到对应目录",
         };
 

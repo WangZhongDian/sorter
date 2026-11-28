@@ -4,6 +4,7 @@ const dvui = @import("dvui");
 const st_mod = @import("../state.zig");
 const comp = @import("../components.zig");
 const theme = @import("../theme.zig");
+const drop = @import("../drop.zig");
 
 pub fn draw(state: *st_mod.State) void {
     var page = dvui.box(@src(), .{ .dir = .horizontal }, .{
@@ -65,6 +66,8 @@ fn drawList(state: *st_mod.State) void {
             };
         }
     }
+
+    drawImportZone();
 
     {
         var scroll = dvui.scrollArea(@src(), .{
@@ -143,6 +146,50 @@ fn drawList(state: *st_mod.State) void {
         .font = dvui.Font.theme(.body).withWeight(.bold),
     })) {
         state.newPreset();
+    }
+}
+
+fn drawImportZone() void {
+    const active = drop.isDragging();
+    const glow = if (active) comp.wave(@src(), "drop_glow", 900_000) else 0.0;
+    const accent = theme.colors.accent.lerp(dvui.Color.white, 0.18 * glow);
+
+    var zone = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .expand = .horizontal,
+        .background = true,
+        .color_fill = .{ .color = if (active) theme.colors.accent_soft else theme.colors.surface_alt },
+        .border = .all(1),
+        .color_border = .{ .color = if (active) accent else theme.colors.border },
+        .corners = .round(12),
+        .padding = .{ .x = 10, .y = 8, .w = 10, .h = 8 },
+        .margin = .{ .y = 8 },
+    });
+    defer zone.deinit();
+
+    dvui.icon(@src(), "import json", dvui.entypo.upload, .{}, .{
+        .min_size_content = .{ .w = 17, .h = 17 },
+        .color_text = .{ .color = if (active) accent else theme.colors.muted },
+        .margin = .{ .w = 10 },
+        .gravity_y = 0.5,
+    });
+
+    {
+        var text = dvui.box(@src(), .{ .dir = .vertical }, .{
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+        });
+        defer text.deinit();
+
+        dvui.labelNoFmt(@src(), if (active) "松开以导入 JSON" else "拖入旧版 JSON", .{}, .{
+            .font = comp.smallFont().withWeight(.bold),
+            .color_text = .{ .color = if (active) accent else theme.colors.text },
+            .margin = .{},
+        });
+        dvui.labelNoFmt(@src(), "自动识别并保存为预设", .{}, .{
+            .font = comp.smallFont().withSize(8),
+            .color_text = .{ .color = theme.colors.faint },
+            .margin = .{ .y = 1 },
+        });
     }
 }
 
