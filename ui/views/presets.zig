@@ -224,6 +224,7 @@ fn drawEditor(state: *st_mod.State) void {
 
 fn drawEditorHeader(state: *st_mod.State) void {
     var save_clicked = false;
+    var duplicate_clicked = false;
     var delete_clicked = false;
     var arm_delete = false;
 
@@ -288,6 +289,23 @@ fn drawEditorHeader(state: *st_mod.State) void {
         }
 
         if (!state.editor.is_new) {
+            if (dvui.button(@src(), "创建副本", .{}, .{
+                .margin = .{ .x = 8 },
+                .padding = .{ .x = 12, .y = 9, .w = 12, .h = 9 },
+                .corners = .round(10),
+                .border = .all(1),
+                .color_border = .{ .color = theme.colors.border },
+                .style = .control,
+                .color_fill = .{ .color = theme.colors.surface_alt },
+                .color_text = .{ .color = theme.colors.text },
+                .font = dvui.Font.theme(.body),
+                .gravity_y = 0.5,
+            })) {
+                duplicate_clicked = true;
+            }
+        }
+
+        if (!state.editor.is_new) {
             if (state.editor.confirmDeleteActive()) {
                 if (dvui.buttonLabelAndIcon(@src(), .{
                     .label = "确认删除",
@@ -334,6 +352,11 @@ fn drawEditorHeader(state: *st_mod.State) void {
         if (saved_ok) {
             state.toastFmt("已保存预设「{s}」", .{state.editor.name.items});
         }
+    }
+    if (duplicate_clicked) {
+        state.duplicateCurrent() catch |err| {
+            state.toastFmt("创建副本失败：{s}", .{st_mod.describeError(err)});
+        };
     }
     if (arm_delete) {
         state.editor.confirm_delete_until_ns = dvui.frameTimeNS() + 3 * std.time.ns_per_s;
@@ -433,14 +456,24 @@ fn textEntryBacked(
         .placeholder = placeholder,
     }, opts);
 
-    if (keep_tail and !pointerPressedInside(te) and te.data().id != dvui.focusedWidgetId()) {
-        const end = te.textGet().len;
-        // Only scroll when the cursor actually needs to move.  Requesting a
-        // scroll every frame keeps the page refreshing and makes the preset
-        // editor flicker when it is scrolled to the bottom.
-        if (te.textLayout.selection.cursor != end) {
-            te.textLayout.selection.moveCursor(end, false);
-            te.textLayout.scroll_to_cursor = true;
+    const focused = te.data().id == dvui.focusedWidgetId();
+    const pressed = pointerPressedInside(te);
+
+    if (keep_tail) {
+        if (focused) {
+            // Focused fields keep the cursor wherever the user put it.  Reset
+            // the flag so losing focus snaps back to the tail once.
+            dvui.dataSet(null, te.data().id, "_sorter_tail_done", false);
+        } else if (!pressed) {
+            const done = dvui.dataGet(null, te.data().id, "_sorter_tail_done", bool) orelse false;
+            const end = te.textGet().len;
+            if (!done or te.textLayout.selection.cursor != end) {
+                te.textLayout.selection.moveCursor(end, false);
+                // Scroll on the next frame, after the text layout has measured
+                // the content width.  Doing it immediately is too early.
+                te.textLayout.scroll_to_cursor_next_frame = true;
+                dvui.dataSet(null, te.data().id, "_sorter_tail_done", true);
+            }
         }
     }
 

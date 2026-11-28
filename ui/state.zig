@@ -490,30 +490,7 @@ pub const State = struct {
             try editor.name.appendSlice(self.gpa, copy);
         }
 
-        const rule_specs = try self.gpa.alloc(sorter.RuleSpec, editor.rules.items.len);
-        defer self.gpa.free(rule_specs);
-        for (editor.rules.items, 0..) |rule, index| {
-            rule_specs[index] = .{
-                .directory = rule.directory.items,
-                .start = rule.start,
-                .end = rule.end,
-            };
-        }
-
-        const extra_save_dirs = try self.gpa.alloc([]const u8, editor.extra_save_dirs.items.len);
-        defer self.gpa.free(extra_save_dirs);
-        for (editor.extra_save_dirs.items, 0..) |dir, index| {
-            extra_save_dirs[index] = dir.items;
-        }
-
-        var config = try sorter.Config.fromSpec(self.gpa, .{
-            .work_dir = editor.work_dir.items,
-            .save_dir = editor.save_dir.items,
-            .extra_save_dirs = extra_save_dirs,
-            .prefix = editor.prefix.items,
-            .suffix = editor.suffix.items,
-            .rules = rule_specs,
-        });
+        var config = try self.buildEditorConfig();
         defer config.deinit();
         try config.validate();
 
@@ -538,6 +515,120 @@ pub const State = struct {
         self.refreshPresets() catch |err| {
             self.toastFmt("预设已保存，但刷新列表失败：{s}", .{describeError(err)});
         };
+    }
+
+    /// Build an owned Config from the current editor content.
+    fn buildEditorConfig(self: *State) !sorter.Config {
+        const editor = &self.editor;
+
+        const rule_specs = try self.gpa.alloc(sorter.RuleSpec, editor.rules.items.len);
+        defer self.gpa.free(rule_specs);
+        for (editor.rules.items, 0..) |rule, index| {
+            rule_specs[index] = .{
+                .directory = rule.directory.items,
+                .start = rule.start,
+                .end = rule.end,
+            };
+        }
+
+        const extra_save_dirs = try self.gpa.alloc([]const u8, editor.extra_save_dirs.items.len);
+        defer self.gpa.free(extra_save_dirs);
+        for (editor.extra_save_dirs.items, 0..) |dir, index| {
+            extra_save_dirs[index] = dir.items;
+        }
+
+        return sorter.Config.fromSpec(self.gpa, .{
+            .work_dir = editor.work_dir.items,
+            .save_dir = editor.save_dir.items,
+            .extra_save_dirs = extra_save_dirs,
+            .prefix = editor.prefix.items,
+            .suffix = editor.suffix.items,
+            .rules = rule_specs,
+        });
+    }
+
+    /// Save the current editor content as a new preset, leaving the original
+    /// preset untouched, and switch the editor to the new copy.
+    pub fn duplicateCurrent(self: *State) !void {
+        const editor = &self.editor;
+        if (editor.is_new) return error.NothingToDuplicate;
+
+        var base = std.mem.trim(u8, editor.name.items, " \t\r\n");
+        if (base.len == 0) base = editor.original_name orelse return error.EmptyName;
+        sorter.validatePresetName(base) catch |err| switch (err) {
+            error.NameTooLong => {},
+            else => return err,
+        };
+
+        const copy_name = try self.copyPresetName(base);
+        defer self.gpa.free(copy_name);
+        const source = try self.gpa.dupe(u8, base);
+        defer self.gpa.free(source);
+
+        var config = try self.buildEditorConfig();
+        defer config.deinit();
+        try self.store.create(copy_name, &config);
+
+        self.refreshPresets() catch |err| {
+            self.toastFmt("副本已创建，但刷新列表失败：{s}", .{describeError(err)});
+        };
+
+        self.editor.loadFromConfig(self.gpa, copy_name, &config) catch {
+            self.toastFmt("副本已创建，但无法载入编辑器", .{});
+            return;
+        };
+        self.editor_serial +%= 1;
+        if (self.run.status == .idle) self.setRunPreset(copy_name);
+
+        self.toastFmt("已从「{s}」创建预设「{s}」", .{ source, copy_name });
+    }
+
+    /// Generate a unique name for a duplicate, e.g. "名称 副本" and
+    /// "名称 副本 2".
+    fn copyPresetName(self: *State, base_in: []const u8) ![]u8 {
+        const suffix = " 副本";
+        const suffix_with_counter = suffix ++ " ";
+        const reserve = 16;
+        const max_stem = sorter.preset.max_name_bytes - reserve;
+
+        var base = base_in;
+        var first_counter: usize = 1;
+
+        // Duplicating a copy should advance the counter instead of producing
+        // names like "foo 副本 副本".
+        if (std.mem.endsWith(u8, base, suffix) and base.len > suffix.len) {
+            base = base[0 .. base.len - suffix.len];
+            first_counter = 2;
+        } else if (std.mem.lastIndexOf(u8, base, suffix_with_counter)) |index| {
+            const counter_text = base[index + suffix_with_counter.len ..];
+            if (counter_text.len > 0 and counter_text.len <= 4) {
+                if (std.fmt.parseInt(usize, counter_text, 10)) |number| {
+                    if (number > 0 and number < 1000) {
+                        base = base[0..index];
+                        first_counter = number + 1;
+                    }
+                } else |_| {}
+            }
+        }
+
+        var base_len = @min(base.len, max_stem);
+        while (base_len > 0 and base_len < base.len and (base[base_len] & 0xc0) == 0x80) : (base_len -= 1) {}
+        while (base_len > 0 and (base[base_len - 1] == ' ' or base[base_len - 1] == '.')) : (base_len -= 1) {}
+        if (base_len == 0) return error.InvalidNameCharacter;
+        const stem = base[0..base_len];
+
+        var counter = first_counter;
+        while (counter < 1000) : (counter += 1) {
+            const candidate = if (counter == 1)
+                try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ stem, suffix })
+            else
+                try std.fmt.allocPrint(self.gpa, "{s}{s} {d}", .{ stem, suffix, counter });
+            defer self.gpa.free(candidate);
+
+            sorter.validatePresetName(candidate) catch continue;
+            if (!try self.store.exists(candidate)) return self.gpa.dupe(u8, candidate);
+        }
+        return error.CopyNameUnavailable;
     }
 
     pub fn deleteCurrent(self: *State) !void {
@@ -790,6 +881,8 @@ pub fn describeError(err: anyerror) []const u8 {
         error.NameTooLong => "预设名称太长",
         error.InvalidNameCharacter => "预设名称包含不允许的字符",
         error.PresetAlreadyExists => "同名预设已存在",
+        error.NothingToDuplicate => "当前预设还没有保存，无法创建副本",
+        error.CopyNameUnavailable => "无法为副本生成唯一名称",
         error.WorkDirNotFound => "工作目录不存在",
         error.WorkDirNotDir => "工作目录不是文件夹",
         error.UserConfigDirUnavailable => "无法确定预设目录",
