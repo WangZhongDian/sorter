@@ -216,6 +216,8 @@ fn drawEditor(state: *st_mod.State) void {
 
         drawBasicFields(state);
         comp.divider(@src());
+        drawOutputDirs(state);
+        comp.divider(@src());
         drawRules(state);
     }
 }
@@ -347,16 +349,19 @@ fn drawBasicFields(state: *st_mod.State) void {
     comp.sectionTitle(@src(), "基本设置");
 
     {
-        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        var rows = dvui.box(@src(), .{ .dir = .vertical }, .{
             .expand = .horizontal,
             .margin = .{ .y = 12 },
         });
-        defer row.deinit();
+        defer rows.deinit();
 
-        if (field(@src(), state, "工作目录", &state.editor.work_dir, "例如 in", 14)) {
+        if (field(@src(), state, "工作目录", &state.editor.work_dir, "例如 in", 0, true)) {
             state.editor.dirty = true;
         }
-        if (field(@src(), state, "输出目录", &state.editor.save_dir, "例如 out", 0)) {
+
+        _ = dvui.spacer(@src(), .{ .min_size_content = .{ .h = 8 } });
+
+        if (field(@src(), state, "默认输出目录", &state.editor.save_dir, "例如 out", 0, true)) {
             state.editor.dirty = true;
         }
     }
@@ -368,10 +373,10 @@ fn drawBasicFields(state: *st_mod.State) void {
         });
         defer row.deinit();
 
-        if (field(@src(), state, "文件名前缀", &state.editor.prefix, "例如 nv20", 14)) {
+        if (field(@src(), state, "文件名前缀", &state.editor.prefix, "例如 nv20", 14, false)) {
             state.editor.dirty = true;
         }
-        if (field(@src(), state, "文件名后缀", &state.editor.suffix, "例如 .png，留空表示不限", 0)) {
+        if (field(@src(), state, "文件名后缀", &state.editor.suffix, "例如 .png，留空表示不限", 0, false)) {
             state.editor.dirty = true;
         }
     }
@@ -384,6 +389,7 @@ fn field(
     backing: *std.ArrayList(u8),
     placeholder: []const u8,
     margin_right: f32,
+    keep_tail: bool,
 ) bool {
     var col = dvui.box(src, .{ .dir = .vertical }, .{
         .expand = .horizontal,
@@ -397,19 +403,188 @@ fn field(
         .margin = .{ .h = 5 },
     });
 
-    var te = dvui.textEntry(@src(), .{
-        .text = .{ .array_list = .{ .backing = backing, .allocator = state.gpa } },
-        .placeholder = placeholder,
-    }, .{
+    var te = textEntryBacked(@src(), state.gpa, backing, placeholder, .{
         .expand = .horizontal,
+        .id_extra = state.editor_serial,
         .padding = .{ .x = 10, .y = 8, .w = 10, .h = 8 },
         .margin = .{},
         .color_fill = .{ .color = theme.colors.surface_alt },
         .color_border = .{ .color = theme.colors.border },
-    });
+    }, keep_tail);
     const changed = te.text_changed;
     te.deinit();
     return changed;
+}
+
+/// A text entry backed by an ArrayList.  When `keep_tail` is true and the
+/// widget is not focused, the cursor is placed at the end so long paths show
+/// their most useful (rightmost) part.
+fn textEntryBacked(
+    src: std.builtin.SourceLocation,
+    allocator: std.mem.Allocator,
+    backing: *std.ArrayList(u8),
+    placeholder: []const u8,
+    opts: dvui.Options,
+    keep_tail: bool,
+) *dvui.TextEntryWidget {
+    var te = dvui.widgetAlloc(dvui.TextEntryWidget);
+    te.init(src, .{
+        .text = .{ .array_list = .{ .backing = backing, .allocator = allocator } },
+        .placeholder = placeholder,
+    }, opts);
+
+    if (keep_tail and !pointerPressedInside(te) and te.data().id != dvui.focusedWidgetId()) {
+        const end = te.textGet().len;
+        // Only scroll when the cursor actually needs to move.  Requesting a
+        // scroll every frame keeps the page refreshing and makes the preset
+        // editor flicker when it is scrolled to the bottom.
+        if (te.textLayout.selection.cursor != end) {
+            te.textLayout.selection.moveCursor(end, false);
+            te.textLayout.scroll_to_cursor = true;
+        }
+    }
+
+    te.processEvents();
+    te.draw();
+    return te;
+}
+
+/// True if a pointer press in this frame landed on `te`.  In that case the
+/// click should decide the cursor position; do not snap it to the end.
+fn pointerPressedInside(te: *dvui.TextEntryWidget) bool {
+    const rect = te.data().borderRectScale().r;
+    for (dvui.events()) |*event| {
+        switch (event.evt) {
+            .mouse => |mouse| {
+                if (mouse.action == .press and mouse.button.pointer() and rect.contains(mouse.p)) {
+                    return true;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn drawOutputDirs(state: *st_mod.State) void {
+    var add_requested = false;
+
+    {
+        var head = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+        });
+        defer head.deinit();
+
+        {
+            var titles = dvui.box(@src(), .{ .dir = .vertical }, .{
+                .expand = .horizontal,
+                .gravity_y = 0.5,
+            });
+            defer titles.deinit();
+
+            comp.sectionTitle(@src(), "其他输出目录");
+            comp.hint(@src(), "第一个输出目录为默认；运行时可在运行页快速切换");
+        }
+
+        if (dvui.buttonLabelAndIcon(@src(), .{
+            .label = "添加输出目录",
+            .tvg_bytes = dvui.entypo.plus,
+            .icon_first = true,
+            .icon_label = "添加输出目录",
+        }, .{
+            .padding = .{ .x = 12, .y = 7, .w = 12, .h = 7 },
+            .margin = .{},
+            .corners = .round(10),
+            .border = .all(1),
+            .color_border = .{ .color = theme.colors.border },
+            .style = .control,
+            .color_fill = .{ .color = theme.colors.surface_alt },
+            .color_text = .{ .color = theme.colors.text },
+            .font = dvui.Font.theme(.body),
+            .gravity_y = 0.5,
+        })) {
+            add_requested = true;
+        }
+    }
+
+    if (state.editor.extra_save_dirs.items.len == 0) {
+        dvui.labelNoFmt(@src(), "还没有其他输出目录，默认只使用上面的输出目录。", .{}, .{
+            .font = comp.smallFont(),
+            .color_text = .{ .color = theme.colors.faint },
+            .margin = .{ .y = 10, .h = 6 },
+        });
+    }
+
+    var remove_index: ?usize = null;
+    for (state.editor.extra_save_dirs.items, 0..) |*dir, index| {
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .background = true,
+            .color_fill = .{ .color = theme.colors.surface_alt },
+            .border = .all(1),
+            .color_border = .{ .color = theme.colors.border_soft },
+            .corners = .round(10),
+            .padding = .all(8),
+            .margin = .{ .h = 6 },
+            .id_extra = index,
+        });
+        defer row.deinit();
+
+        var label_buf: [32]u8 = undefined;
+        const label_text = std.fmt.bufPrint(&label_buf, "备选 {d}", .{index + 2}) catch "备选";
+        dvui.labelNoFmt(@src(), label_text, .{}, .{
+            .font = comp.smallFont(),
+            .color_text = .{ .color = theme.colors.muted },
+            .min_size_content = .{ .w = 50 },
+            .margin = .{ .x = 6 },
+            .gravity_y = 0.5,
+        });
+
+        var te = textEntryBacked(@src(), state.gpa, dir, "例如 out2", .{
+            .expand = .horizontal,
+            .id_extra = state.editor_serial * 1000 + index,
+            .padding = .{ .x = 8, .y = 6, .w = 8, .h = 6 },
+            .margin = .{ .x = 8 },
+            .color_fill = .{ .color = theme.colors.surface },
+            .color_border = .{ .color = theme.colors.border },
+            .font = dvui.Font.theme(.body),
+        }, true);
+        const changed = te.text_changed;
+        te.deinit();
+        if (changed) state.editor.dirty = true;
+
+        if (dvui.buttonIcon(@src(), "删除这个输出目录", dvui.entypo.trash, .{}, .{}, .{
+            .id_extra = index,
+            .min_size_content = .{ .w = 13, .h = 13 },
+            .max_size_content = .{ .w = 13, .h = 13 },
+            .padding = .all(7),
+            .margin = .{ .x = 8 },
+            .corners = .round(8),
+            .background = true,
+            .color_fill = .{ .color = theme.colors.surface },
+            .color_border = .{ .color = theme.colors.border },
+            .border = .all(1),
+            .color_text = .{ .color = theme.colors.red },
+            .gravity_y = 0.5,
+        })) {
+            remove_index = index;
+        }
+    }
+
+    if (add_requested) {
+        var dir: std.ArrayList(u8) = .empty;
+        state.editor.extra_save_dirs.append(state.gpa, dir) catch {
+            dir.deinit(state.gpa);
+            state.toastFmt("内存不足，无法添加输出目录", .{});
+        };
+        state.editor.dirty = true;
+    }
+
+    if (remove_index) |index| {
+        var removed = state.editor.extra_save_dirs.orderedRemove(index);
+        removed.deinit(state.gpa);
+        state.editor.dirty = true;
+    }
 }
 
 fn drawRules(state: *st_mod.State) void {

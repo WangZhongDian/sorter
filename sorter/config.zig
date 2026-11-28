@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 /// {
 ///   "work_dir": "in",
 ///   "save_dir": "out",
+///   "extra_save_dirs": ["out-b", "out-c"],
 ///   "prefix": "shot",
 ///   "suffix": ".png",
 ///   "config": [
@@ -22,12 +23,17 @@ const Allocator = std.mem.Allocator;
 /// }
 /// ```
 ///
+/// `save_dir` is the default (first) output directory. `extra_save_dirs`
+/// holds additional choices; both are compatible with old configurations.
+///
 /// `rules` is accepted as an alias for `config` when reading. The canonical
 /// field name written back is `config`.
 pub const Config = struct {
     allocator: Allocator,
     work_dir: []u8,
     save_dir: []u8,
+    /// Additional output directories. `save_dir` is always the first/default.
+    extra_save_dirs: [][]u8,
     prefix: []u8,
     suffix: []u8,
     rules: []Rule,
@@ -49,6 +55,8 @@ pub const Config = struct {
     pub const Spec = struct {
         work_dir: []const u8 = "",
         save_dir: []const u8 = "",
+        /// Additional output directories; `save_dir` remains the default.
+        extra_save_dirs: []const []const u8 = &.{},
         prefix: []const u8 = "",
         suffix: []const u8 = "",
         rules: []const RuleSpec = &.{},
@@ -59,6 +67,8 @@ pub const Config = struct {
         InvalidWorkDir,
         EmptySaveDir,
         InvalidSaveDir,
+        EmptyExtraSaveDir,
+        InvalidExtraSaveDir,
         EmptyRuleDirectory,
         InvalidRuleDirectory,
         InvalidRuleRange,
@@ -80,6 +90,12 @@ pub const Config = struct {
         const save_dir = try allocator.dupe(u8, spec.save_dir);
         errdefer allocator.free(save_dir);
 
+        const extra_save_dirs = try allocator.alloc([]u8, spec.extra_save_dirs.len);
+        errdefer allocator.free(extra_save_dirs);
+
+        var initialized_extra_save_dirs: usize = 0;
+        errdefer for (extra_save_dirs[0..initialized_extra_save_dirs]) |dir| allocator.free(dir);
+
         const prefix = try allocator.dupe(u8, spec.prefix);
         errdefer allocator.free(prefix);
 
@@ -91,6 +107,11 @@ pub const Config = struct {
 
         var initialized_rules: usize = 0;
         errdefer for (rules[0..initialized_rules]) |rule| allocator.free(rule.directory);
+
+        for (spec.extra_save_dirs, 0..) |dir, index| {
+            extra_save_dirs[index] = try allocator.dupe(u8, dir);
+            initialized_extra_save_dirs += 1;
+        }
 
         for (spec.rules, 0..) |rule, index| {
             rules[index] = .{
@@ -105,6 +126,7 @@ pub const Config = struct {
             .allocator = allocator,
             .work_dir = work_dir,
             .save_dir = save_dir,
+            .extra_save_dirs = extra_save_dirs,
             .prefix = prefix,
             .suffix = suffix,
             .rules = rules,
@@ -115,6 +137,8 @@ pub const Config = struct {
         const allocator = self.allocator;
         allocator.free(self.work_dir);
         allocator.free(self.save_dir);
+        for (self.extra_save_dirs) |dir| allocator.free(dir);
+        allocator.free(self.extra_save_dirs);
         allocator.free(self.prefix);
         allocator.free(self.suffix);
         for (self.rules) |rule| allocator.free(rule.directory);
@@ -152,6 +176,7 @@ pub const Config = struct {
         return fromSpec(allocator, .{
             .work_dir = wire.work_dir,
             .save_dir = wire.save_dir,
+            .extra_save_dirs = wire.extra_save_dirs,
             .prefix = wire.prefix,
             .suffix = wire.suffix,
             .rules = rule_specs,
@@ -218,6 +243,11 @@ pub const Config = struct {
         if (self.save_dir.len == 0) return error.EmptySaveDir;
         if (std.mem.indexOfScalar(u8, self.save_dir, 0) != null) return error.InvalidSaveDir;
 
+        for (self.extra_save_dirs) |dir| {
+            if (dir.len == 0) return error.EmptyExtraSaveDir;
+            if (std.mem.indexOfScalar(u8, dir, 0) != null) return error.InvalidExtraSaveDir;
+        }
+
         for (self.rules) |rule| {
             if (rule.directory.len == 0) return error.EmptyRuleDirectory;
             if (!isSafeRelativeSubdir(rule.directory)) return error.InvalidRuleDirectory;
@@ -234,9 +264,27 @@ pub const Config = struct {
         return null;
     }
 
+    /// Number of usable output directories. `save_dir` always counts as one.
+    pub fn outputDirCount(self: *const Config) usize {
+        return 1 + self.extra_save_dirs.len;
+    }
+
+    /// Output directory by index. Index 0 is always `save_dir` (the default);
+    /// indexes 1.. are `extra_save_dirs`.
+    pub fn outputDir(self: *const Config, index: usize) ?[]const u8 {
+        if (index == 0) return self.save_dir;
+        const extra_index = index - 1;
+        if (extra_index >= self.extra_save_dirs.len) return null;
+        return self.extra_save_dirs[extra_index];
+    }
+
     pub fn eql(a: *const Config, b: *const Config) bool {
         if (!std.mem.eql(u8, a.work_dir, b.work_dir)) return false;
         if (!std.mem.eql(u8, a.save_dir, b.save_dir)) return false;
+        if (a.extra_save_dirs.len != b.extra_save_dirs.len) return false;
+        for (a.extra_save_dirs, b.extra_save_dirs) |a_dir, b_dir| {
+            if (!std.mem.eql(u8, a_dir, b_dir)) return false;
+        }
         if (!std.mem.eql(u8, a.prefix, b.prefix)) return false;
         if (!std.mem.eql(u8, a.suffix, b.suffix)) return false;
         if (a.rules.len != b.rules.len) return false;
@@ -255,6 +303,8 @@ pub const Config = struct {
         try json_writer.write(self.work_dir);
         try json_writer.objectField("save_dir");
         try json_writer.write(self.save_dir);
+        try json_writer.objectField("extra_save_dirs");
+        try json_writer.write(self.extra_save_dirs);
         try json_writer.objectField("prefix");
         try json_writer.write(self.prefix);
         try json_writer.objectField("suffix");
@@ -268,6 +318,7 @@ pub const Config = struct {
 const WireConfig = struct {
     work_dir: []const u8 = "",
     save_dir: []const u8 = "",
+    extra_save_dirs: []const []const u8 = &.{},
     prefix: []const u8 = "",
     suffix: []const u8 = "",
     config: ?[]const WireRule = null,
@@ -397,6 +448,44 @@ test "parse rejects a rule without a range" {
     try std.testing.expectError(error.MissingRuleEnd, Config.parse(allocator, source));
 }
 
+test "parse and serialize extra output directories" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\{
+        \\  "work_dir": "in",
+        \\  "save_dir": "out",
+        \\  "extra_save_dirs": ["out2", "out3"],
+        \\  "config": [
+        \\    { "directory": "a", "start": 1, "end": 2 }
+        \\  ]
+        \\}
+    ;
+
+    var config = try Config.parse(allocator, source);
+    defer config.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), config.outputDirCount());
+    try std.testing.expectEqualStrings("out", config.outputDir(0).?);
+    try std.testing.expectEqualStrings("out2", config.outputDir(1).?);
+    try std.testing.expectEqualStrings("out3", config.outputDir(2).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), config.outputDir(3));
+
+    const json = try config.toJson(allocator);
+    defer allocator.free(json);
+
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"extra_save_dirs\"") != null);
+
+    var round_tripped = try Config.parse(allocator, json);
+    defer round_tripped.deinit();
+    try std.testing.expect(Config.eql(&config, &round_tripped));
+
+    // Old configurations without the array still mean a single output dir.
+    var legacy = try Config.parse(allocator, legacy_json);
+    defer legacy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), legacy.outputDirCount());
+    try std.testing.expectEqualStrings("t1", legacy.outputDir(0).?);
+}
+
 test "serialize uses the config key and round-trips" {
     const allocator = std.testing.allocator;
 
@@ -490,6 +579,22 @@ test "validate catches bad configurations" {
     });
     defer control_dir.deinit();
     try std.testing.expectError(error.InvalidRuleDirectory, control_dir.validate());
+
+    var empty_extra = try Config.fromSpec(allocator, .{
+        .work_dir = "in",
+        .save_dir = "out",
+        .extra_save_dirs = &.{""},
+    });
+    defer empty_extra.deinit();
+    try std.testing.expectError(error.EmptyExtraSaveDir, empty_extra.validate());
+
+    var nul_extra = try Config.fromSpec(allocator, .{
+        .work_dir = "in",
+        .save_dir = "out",
+        .extra_save_dirs = &.{"out\x00bad"},
+    });
+    defer nul_extra.deinit();
+    try std.testing.expectError(error.InvalidExtraSaveDir, nul_extra.validate());
 }
 
 test "findRule uses inclusive ranges and first match wins" {

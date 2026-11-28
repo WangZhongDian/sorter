@@ -116,27 +116,6 @@ fn drawHero(state: *st_mod.State) void {
                 .color_text = .{ .color = theme.colors.text },
                 .margin = .{ .y = 5 },
             });
-
-            if (state.run.summary_ok) {
-                const prefix_text = if (state.run.summary_prefix.items.len > 0) state.run.summary_prefix.items else "（空）";
-                const suffix_text = if (state.run.summary_suffix.items.len > 0) state.run.summary_suffix.items else "（空）";
-                dvui.label(@src(), "{s} → {s} · 前缀 {s} · 后缀 {s}", .{
-                    state.run.summary_work.items,
-                    state.run.summary_save.items,
-                    prefix_text,
-                    suffix_text,
-                }, .{
-                    .font = dvui.Font.theme(.body).withSize(10),
-                    .color_text = .{ .color = theme.colors.muted },
-                    .margin = .{},
-                });
-            } else {
-                dvui.labelNoFmt(@src(), "选择预设后开始监听工作目录", .{}, .{
-                    .font = comp.smallFont(),
-                    .color_text = .{ .color = theme.colors.faint },
-                    .margin = .{},
-                });
-            }
         }
 
         if (running) {
@@ -192,6 +171,40 @@ fn drawHero(state: *st_mod.State) void {
     }
 
     {
+        var summary_row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .margin = .{ .y = 8 },
+        });
+        defer summary_row.deinit();
+
+        if (state.run.summary_ok) {
+            const prefix_text = if (state.run.summary_prefix.items.len > 0) state.run.summary_prefix.items else "（空）";
+            const suffix_text = if (state.run.summary_suffix.items.len > 0) state.run.summary_suffix.items else "（空）";
+            var work_buf: [64]u8 = undefined;
+            var save_buf: [64]u8 = undefined;
+            const work_text = comp.shortenPath(&work_buf, state.run.summary_work.items, 48);
+            const save_text = comp.shortenPath(&save_buf, state.run.summary_save.items, 48);
+            dvui.label(@src(), "{s} → {s} · 前缀 {s} · 后缀 {s}", .{
+                work_text,
+                save_text,
+                prefix_text,
+                suffix_text,
+            }, .{
+                .font = dvui.Font.theme(.body).withSize(10),
+                .color_text = .{ .color = theme.colors.muted },
+                .expand = .horizontal,
+                .margin = .{},
+            });
+        } else {
+            dvui.labelNoFmt(@src(), "选择预设后开始监听工作目录", .{}, .{
+                .font = comp.smallFont(),
+                .color_text = .{ .color = theme.colors.faint },
+                .margin = .{},
+            });
+        }
+    }
+
+    {
         var picker = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
             .margin = .{ .y = 10 },
@@ -230,7 +243,7 @@ fn drawHero(state: *st_mod.State) void {
                     .border = .all(1),
                     .font = dvui.Font.theme(.body),
                 });
-                if (changed) state.setRunPreset(names[selected]);
+                if (changed and state.run.status == .idle) state.setRunPreset(names[selected]);
             } else |_| {}
         } else {
             dvui.labelNoFmt(@src(), "还没有预设", .{}, .{
@@ -249,13 +262,64 @@ fn drawHero(state: *st_mod.State) void {
             }
         }
 
+        if (names.len > 0 and state.run.output_dirs.items.len > 0) {
+            _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 18 } });
+
+            dvui.labelNoFmt(@src(), "输出目录", .{}, .{
+                .font = comp.smallFont(),
+                .color_text = .{ .color = theme.colors.muted },
+                .margin = .{ .w = 10 },
+                .gravity_y = 0.5,
+            });
+
+            const outputs = state.run.output_dirs.items;
+            if (dvui.currentWindow().arena().alloc([]const u8, outputs.len)) |entries| {
+                for (outputs, 0..) |output, index| {
+                    entries[index] = output;
+                    if (dvui.currentWindow().arena().alloc(u8, 34)) |buf| {
+                        entries[index] = comp.shortenPath(buf, output, 34);
+                    } else |_| {}
+                }
+
+                var output_selected = @min(state.run.selected_output, outputs.len - 1);
+                const output_changed = dvui.dropdown(@src(), entries, .{ .choice = &output_selected }, .{}, .{
+                    .min_size_content = .{ .w = 280 },
+                    .max_size_content = .width(280),
+                    .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
+                    .margin = .{},
+                    .corners = .round(10),
+                    .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
+                    .color_border = .{ .color = theme.colors.border },
+                    .border = .all(1),
+                    .font = dvui.Font.theme(.body),
+                });
+                if (output_changed) state.setRunOutput(output_selected);
+            } else |_| {}
+
+            if (outputs.len > 1) {
+                if (dvui.buttonIcon(@src(), "切换到下一个输出目录", dvui.entypo.cycle, .{}, .{}, .{
+                    .min_size_content = .{ .w = 14, .h = 14 },
+                    .max_size_content = .{ .w = 14, .h = 14 },
+                    .padding = .all(7),
+                    .margin = .{ .x = 8 },
+                    .corners = .round(9),
+                    .background = true,
+                    .color_fill = .{ .color = theme.colors.surface_alt },
+                    .color_border = .{ .color = theme.colors.border },
+                    .border = .all(1),
+                    .color_text = .{ .color = theme.colors.muted },
+                    .gravity_y = 0.5,
+                })) {
+                    state.setRunOutput((state.run.selected_output + 1) % outputs.len);
+                }
+            }
+
+            if (state.run.selected_output == 0) {
+                comp.pill(@src(), "默认", theme.colors.accent_soft, theme.colors.accent);
+            }
+        }
+
         _ = dvui.spacer(@src(), .{ .expand = .horizontal });
-        dvui.labelNoFmt(@src(), "运行时使用预设中已保存的配置", .{}, .{
-            .font = comp.smallFont(),
-            .color_text = .{ .color = theme.colors.faint },
-            .margin = .{},
-            .gravity_y = 0.5,
-        });
     }
 
     if (running) {

@@ -71,6 +71,9 @@ pub const Observer = struct {
 
 pub const Options = struct {
     observer: Observer = .{},
+    /// Use this directory instead of `config.save_dir` for this scan.
+    /// The run page uses it to switch output folders without cloning Config.
+    save_dir: ?[]const u8 = null,
 };
 
 pub const Stats = struct {
@@ -89,16 +92,30 @@ pub const Stats = struct {
 
 /// Ensure `save_dir` and every rule target directory exist.
 pub fn ensureDirectories(allocator: Allocator, io: std.Io, config: *const Config) !void {
+    return ensureDirectoriesAt(allocator, io, config, config.save_dir);
+}
+
+fn ensureDirectoriesAt(
+    allocator: Allocator,
+    io: std.Io,
+    config: *const Config,
+    save_dir: []const u8,
+) !void {
     try config.validate();
 
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, config.save_dir);
+    try cwd.createDirPath(io, save_dir);
 
     for (config.rules) |rule| {
-        const target_dir = try std.fs.path.join(allocator, &.{ config.save_dir, rule.directory });
+        const target_dir = try std.fs.path.join(allocator, &.{ save_dir, rule.directory });
         defer allocator.free(target_dir);
         try cwd.createDirPath(io, target_dir);
     }
+}
+
+fn validateSaveDir(save_dir: []const u8) !void {
+    if (save_dir.len == 0) return error.EmptySaveDir;
+    if (std.mem.indexOfScalar(u8, save_dir, 0) != null) return error.InvalidSaveDir;
 }
 
 /// Scan the work directory once and move every matching file.
@@ -110,6 +127,9 @@ pub fn sortOnce(
 ) !Stats {
     try config.validate();
 
+    const save_dir = options.save_dir orelse config.save_dir;
+    try validateSaveDir(save_dir);
+
     const cwd = std.Io.Dir.cwd();
     var work = cwd.openDir(io, config.work_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return error.WorkDirNotFound,
@@ -118,7 +138,7 @@ pub fn sortOnce(
     };
     defer work.close(io);
 
-    try ensureDirectories(allocator, io, config);
+    try ensureDirectoriesAt(allocator, io, config, save_dir);
 
     var stats: Stats = .{};
     var iterator = work.iterate();
@@ -138,7 +158,7 @@ pub fn sortOnce(
         const rule = config.rules[matched.rule_index];
         const source = try std.fs.path.join(allocator, &.{ config.work_dir, entry.name });
         defer allocator.free(source);
-        const target_dir = try std.fs.path.join(allocator, &.{ config.save_dir, rule.directory });
+        const target_dir = try std.fs.path.join(allocator, &.{ save_dir, rule.directory });
         defer allocator.free(target_dir);
         const target = try std.fs.path.join(allocator, &.{ target_dir, entry.name });
         defer allocator.free(target);
@@ -176,6 +196,8 @@ pub const WatchOptions = struct {
     /// Stop after this many scans (useful for tests or one-shot jobs).
     max_scans: ?usize = null,
     observer: Observer = .{},
+    /// Override `config.save_dir` for every scan.
+    save_dir: ?[]const u8 = null,
     log_scan_errors: bool = true,
 };
 
@@ -213,7 +235,10 @@ pub fn watch(
             if (stop.load(.acquire)) break;
         }
 
-        const stats = sortOnce(allocator, io, config, .{ .observer = options.observer }) catch |err| switch (err) {
+        const stats = sortOnce(allocator, io, config, .{
+            .observer = options.observer,
+            .save_dir = options.save_dir,
+        }) catch |err| switch (err) {
             error.Canceled => break,
             else => {
                 result.failed_scans += 1;
@@ -360,6 +385,51 @@ test "sortOnce moves matching files and leaves the rest" {
     try tmp.tmp.dir.access(io, "work/nv20007.jpg", .{});
     try tmp.tmp.dir.access(io, "work/other001.png", .{});
     try tmp.tmp.dir.access(io, "work/nv20006.png", .{});
+}
+
+test "sortOnce can use an alternate output directory" {
+    const test_support = @import("test_support.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = try test_support.TempDir.init(allocator);
+    defer tmp.deinit(allocator);
+
+    try tmp.tmp.dir.createDirPath(io, "work");
+    try tmp.tmp.dir.writeFile(io, .{ .sub_path = "work/nv20005.png", .data = "five" });
+
+    const work_dir = try tmp.join(allocator, &.{"work"});
+    defer allocator.free(work_dir);
+    const default_save_dir = try tmp.join(allocator, &.{"save-default"});
+    defer allocator.free(default_save_dir);
+    const alt_save_dir = try tmp.join(allocator, &.{"save-alt"});
+    defer allocator.free(alt_save_dir);
+
+    const extra_save_dirs = [_][]const u8{alt_save_dir};
+    var config = try Config.fromSpec(allocator, .{
+        .work_dir = work_dir,
+        .save_dir = default_save_dir,
+        .extra_save_dirs = &extra_save_dirs,
+        .prefix = "nv20",
+        .suffix = ".png",
+        .rules = &.{
+            .{ .directory = "attack", .start = 0, .end = 10 },
+        },
+    });
+    defer config.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), config.outputDirCount());
+    try std.testing.expectEqualStrings(default_save_dir, config.outputDir(0).?);
+    try std.testing.expectEqualStrings(alt_save_dir, config.outputDir(1).?);
+
+    const stats = try sortOnce(allocator, io, &config, .{ .save_dir = config.outputDir(1) });
+    try std.testing.expectEqual(@as(usize, 1), stats.moved);
+
+    try tmp.tmp.dir.access(io, "save-alt/attack/nv20005.png", .{});
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.tmp.dir.access(io, "save-default/attack/nv20005.png", .{}),
+    );
 }
 
 test "sortOnce reports moves to an observer" {

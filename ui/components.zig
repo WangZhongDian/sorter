@@ -183,6 +183,32 @@ pub fn formatElapsed(buffer: []u8, elapsed_ms: i64) []const u8 {
     }) catch "--:--";
 }
 
+/// Shorten a long path by replacing its middle with an ellipsis.  A small
+/// prefix and most of the suffix stay visible, which is the useful part when
+/// paths share long parent directories.
+///
+/// `buffer` must be at least `max_bytes` long.  The returned slice always
+/// points into `buffer` when shortening happened.
+pub fn shortenPath(buffer: []u8, path: []const u8, max_bytes: usize) []const u8 {
+    const limit = @min(max_bytes, buffer.len);
+    if (path.len <= limit or limit < 12) return path;
+
+    const ellipsis = "…";
+    var prefix_len = @min(14, limit / 5);
+    while (prefix_len > 0 and (path[prefix_len] & 0xc0) == 0x80) : (prefix_len -= 1) {}
+
+    var suffix_start = path.len - (limit - prefix_len - ellipsis.len);
+    while (suffix_start < path.len and (path[suffix_start] & 0xc0) == 0x80) : (suffix_start += 1) {}
+
+    if (suffix_start <= prefix_len) return path[0..limit];
+
+    const suffix_len = path.len - suffix_start;
+    @memcpy(buffer[0..prefix_len], path[0..prefix_len]);
+    @memcpy(buffer[prefix_len..][0..ellipsis.len], ellipsis);
+    @memcpy(buffer[prefix_len + ellipsis.len ..][0..suffix_len], path[suffix_start..]);
+    return buffer[0 .. prefix_len + ellipsis.len + suffix_len];
+}
+
 pub fn statTile(
     src: std.builtin.SourceLocation,
     label: []const u8,

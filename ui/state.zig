@@ -35,6 +35,7 @@ pub const Editor = struct {
     name: std.ArrayList(u8) = .empty,
     work_dir: std.ArrayList(u8) = .empty,
     save_dir: std.ArrayList(u8) = .empty,
+    extra_save_dirs: std.ArrayList(std.ArrayList(u8)) = .empty,
     prefix: std.ArrayList(u8) = .empty,
     suffix: std.ArrayList(u8) = .empty,
     rules: std.ArrayList(RuleEdit) = .empty,
@@ -51,6 +52,8 @@ pub const Editor = struct {
         self.name.deinit(gpa);
         self.work_dir.deinit(gpa);
         self.save_dir.deinit(gpa);
+        for (self.extra_save_dirs.items) |*dir| dir.deinit(gpa);
+        self.extra_save_dirs.deinit(gpa);
         self.prefix.deinit(gpa);
         self.suffix.deinit(gpa);
         for (self.rules.items) |*rule| rule.directory.deinit(gpa);
@@ -72,6 +75,12 @@ pub const Editor = struct {
         try self.name.appendSlice(gpa, name);
         try self.work_dir.appendSlice(gpa, config.work_dir);
         try self.save_dir.appendSlice(gpa, config.save_dir);
+        for (config.extra_save_dirs) |dir| {
+            var extra: std.ArrayList(u8) = .empty;
+            errdefer extra.deinit(gpa);
+            try extra.appendSlice(gpa, dir);
+            try self.extra_save_dirs.append(gpa, extra);
+        }
         try self.prefix.appendSlice(gpa, config.prefix);
         try self.suffix.appendSlice(gpa, config.suffix);
 
@@ -102,6 +111,7 @@ const RunContext = struct {
     config: sorter.Config,
     shared: *Shared,
     stop: *std.atomic.Value(bool),
+    output_choice: *std.atomic.Value(usize),
     started_ns: i96,
     preset_name: []u8,
     interval_ns: i96 = sorter.default_interval.nanoseconds,
@@ -127,6 +137,10 @@ pub const RunState = struct {
     summary_prefix: std.ArrayList(u8) = .empty,
     summary_suffix: std.ArrayList(u8) = .empty,
     summary_ok: bool = false,
+    /// Output directories for the selected/running preset. Index 0 is default.
+    output_dirs: std.ArrayList([]u8) = .empty,
+    selected_output: usize = 0,
+    output_choice: std.atomic.Value(usize) = .init(0),
     auto_scroll: bool = true,
     log_scroll: dvui.ScrollInfo = .{},
     last_log_serial: u64 = 0,
@@ -154,6 +168,8 @@ pub const RunState = struct {
         self.summary_save.deinit(gpa);
         self.summary_prefix.deinit(gpa);
         self.summary_suffix.deinit(gpa);
+        for (self.output_dirs.items) |dir| gpa.free(dir);
+        self.output_dirs.deinit(gpa);
     }
 
     pub fn updateDisplay(self: *RunState) void {
@@ -370,9 +386,59 @@ pub const State = struct {
     }
 
     pub fn setRunPreset(self: *State, name: []const u8) void {
+        // The running worker owns a snapshot of the preset; changing the
+        // selection mid-run would make the run page and the worker disagree.
+        if (self.run.status != .idle) return;
         self.run.selected_name.clearRetainingCapacity();
         self.run.selected_name.appendSlice(self.gpa, name) catch {};
         self.loadRunSummary();
+    }
+
+    /// Replace the run page's output list with one built from `config`.
+    /// `preferred` is kept when still in range; otherwise index 0 is selected.
+    fn rebuildRunOutputs(self: *State, config: *const sorter.Config, preferred: usize) !void {
+        var fresh: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (fresh.items) |dir| self.gpa.free(dir);
+            fresh.deinit(self.gpa);
+        }
+
+        const default_copy = try self.gpa.dupe(u8, config.save_dir);
+        fresh.append(self.gpa, default_copy) catch |err| {
+            self.gpa.free(default_copy);
+            return err;
+        };
+
+        for (config.extra_save_dirs) |dir| {
+            const copy = try self.gpa.dupe(u8, dir);
+            fresh.append(self.gpa, copy) catch |err| {
+                self.gpa.free(copy);
+                return err;
+            };
+        }
+
+        for (self.run.output_dirs.items) |dir| self.gpa.free(dir);
+        self.run.output_dirs.deinit(self.gpa);
+        self.run.output_dirs = fresh;
+        self.run.selected_output = if (preferred < fresh.items.len) preferred else 0;
+        self.run.output_choice.store(self.run.selected_output, .release);
+    }
+
+    fn currentOutput(self: *const State, config: *const sorter.Config) []const u8 {
+        if (self.run.selected_output < self.run.output_dirs.items.len) {
+            return self.run.output_dirs.items[self.run.selected_output];
+        }
+        return config.save_dir;
+    }
+
+    /// Switch the output directory used by the current (or next) run.
+    pub fn setRunOutput(self: *State, index: usize) void {
+        if (index >= self.run.output_dirs.items.len) return;
+        self.run.selected_output = index;
+        self.run.output_choice.store(index, .release);
+
+        self.run.summary_save.clearRetainingCapacity();
+        self.run.summary_save.appendSlice(self.gpa, self.run.output_dirs.items[index]) catch {};
     }
 
     fn loadRunSummary(self: *State) void {
@@ -389,8 +455,12 @@ pub const State = struct {
         var config = self.store.load(name) catch return;
         defer config.deinit();
 
+        if (run.status == .idle) {
+            self.rebuildRunOutputs(&config, 0) catch {};
+        }
+
         run.summary_work.appendSlice(self.gpa, config.work_dir) catch return;
-        run.summary_save.appendSlice(self.gpa, config.save_dir) catch return;
+        run.summary_save.appendSlice(self.gpa, self.currentOutput(&config)) catch return;
         run.summary_prefix.appendSlice(self.gpa, config.prefix) catch return;
         run.summary_suffix.appendSlice(self.gpa, config.suffix) catch return;
         run.summary_ok = true;
@@ -430,9 +500,16 @@ pub const State = struct {
             };
         }
 
+        const extra_save_dirs = try self.gpa.alloc([]const u8, editor.extra_save_dirs.items.len);
+        defer self.gpa.free(extra_save_dirs);
+        for (editor.extra_save_dirs.items, 0..) |dir, index| {
+            extra_save_dirs[index] = dir.items;
+        }
+
         var config = try sorter.Config.fromSpec(self.gpa, .{
             .work_dir = editor.work_dir.items,
             .save_dir = editor.save_dir.items,
+            .extra_save_dirs = extra_save_dirs,
             .prefix = editor.prefix.items,
             .suffix = editor.suffix.items,
             .rules = rule_specs,
@@ -489,6 +566,10 @@ pub const State = struct {
         var config = try self.store.load(name);
         errdefer config.deinit();
 
+        try self.rebuildRunOutputs(&config, self.run.selected_output);
+        self.run.summary_save.clearRetainingCapacity();
+        self.run.summary_save.appendSlice(self.gpa, self.currentOutput(&config)) catch {};
+
         const shared = try self.gpa.create(Shared);
         errdefer self.gpa.destroy(shared);
         shared.* = .{};
@@ -506,6 +587,7 @@ pub const State = struct {
             .config = config,
             .shared = shared,
             .stop = &self.run.stop,
+            .output_choice = &self.run.output_choice,
             .started_ns = std.Io.Clock.real.now(self.io).nanoseconds,
             .preset_name = preset_copy,
         };
@@ -566,6 +648,14 @@ pub const State = struct {
                 self.run.thread = null;
             }
             self.run.shared = null;
+
+            // The worker is gone, so release the log queue's retained capacity
+            // before destroying the shared state.
+            shared.mutex.lockUncancelable(self.io);
+            for (shared.logs.items) |entry| self.gpa.free(entry.message);
+            shared.logs.deinit(self.gpa);
+            shared.mutex.unlock(self.io);
+
             self.gpa.destroy(shared);
             self.run.status = .idle;
             self.run.stop.store(false, .release);
@@ -600,8 +690,11 @@ fn workerMain(ctx: *RunContext) void {
     var moved_total: usize = 0;
 
     while (!ctx.stop.load(.acquire)) {
+        const output_index = ctx.output_choice.load(.acquire);
+        const save_dir = ctx.config.outputDir(output_index) orelse ctx.config.save_dir;
         const stats = sorter.sortOnce(gpa, io, &ctx.config, .{
             .observer = .{ .context = ctx, .callback = onSortEvent },
+            .save_dir = save_dir,
         }) catch |err| {
             pushLog(ctx, .err, "扫描失败：{s}", .{describeError(err)});
             if (!sleepInterval(ctx)) break;
@@ -688,6 +781,8 @@ pub fn describeError(err: anyerror) []const u8 {
         error.InvalidWorkDir => "工作目录无效",
         error.EmptySaveDir => "输出目录不能为空",
         error.InvalidSaveDir => "输出目录无效",
+        error.EmptyExtraSaveDir => "其他输出目录不能为空",
+        error.InvalidExtraSaveDir => "其他输出目录无效",
         error.EmptyRuleDirectory => "规则的目录名不能为空",
         error.InvalidRuleDirectory => "规则目录必须是输出目录下的相对路径",
         error.InvalidRuleRange => "规则的起始编号不能大于结束编号",
