@@ -1,0 +1,215 @@
+//! Small drawing helpers shared by both pages.
+const std = @import("std");
+const dvui = @import("dvui");
+const theme = @import("theme.zig");
+
+pub const card_radius: f32 = 16;
+
+pub fn card() dvui.Options {
+    return .{
+        .background = true,
+        .border = .all(1),
+        .padding = .all(18),
+        .corners = .round(card_radius),
+        .color_fill = .{ .color = theme.colors.surface },
+        .color_border = .{ .color = theme.colors.border_soft },
+        .box_shadow = .{
+            .color = dvui.Color.black,
+            .offset = .{ .x = 0, .y = 6 },
+            .fade = 26,
+            .alpha = 0.28,
+        },
+    };
+}
+
+pub fn smallFont() dvui.Font {
+    return dvui.Font.theme(.body).withSize(9);
+}
+
+pub fn titleFont() dvui.Font {
+    return dvui.Font.theme(.title).withWeight(.bold);
+}
+
+pub fn sectionTitle(src: std.builtin.SourceLocation, text: []const u8) void {
+    dvui.labelNoFmt(src, text, .{}, .{
+        .font = dvui.Font.theme(.heading),
+        .color_text = .{ .color = theme.colors.text },
+        .margin = .{},
+    });
+}
+
+pub fn caption(src: std.builtin.SourceLocation, text: []const u8) void {
+    dvui.labelNoFmt(src, text, .{}, .{
+        .font = smallFont(),
+        .color_text = .{ .color = theme.colors.muted },
+        .margin = .{},
+    });
+}
+
+pub fn hint(src: std.builtin.SourceLocation, text: []const u8) void {
+    dvui.labelNoFmt(src, text, .{}, .{
+        .font = smallFont(),
+        .color_text = .{ .color = theme.colors.faint },
+        .margin = .{},
+    });
+}
+
+pub fn pill(
+    src: std.builtin.SourceLocation,
+    text: []const u8,
+    fill: dvui.Color,
+    text_color: dvui.Color,
+) void {
+    dvui.labelNoFmt(src, text, .{}, .{
+        .font = smallFont().withWeight(.bold),
+        .background = true,
+        .color_fill = .{ .color = fill },
+        .color_text = .{ .color = text_color },
+        .color_border = .{ .color = dvui.Color.transparent },
+        .border = .all(0),
+        .corners = .round(1000),
+        .padding = .{ .x = 8, .y = 3, .w = 8, .h = 3 },
+        .margin = .{},
+        .gravity_y = 0.5,
+    });
+}
+
+pub fn divider(src: std.builtin.SourceLocation) void {
+    var line = dvui.box(src, .{}, .{
+        .expand = .horizontal,
+        .min_size_content = .{ .h = 1 },
+        .background = true,
+        .color_fill = .{ .color = theme.colors.border_soft },
+        .margin = .{ .y = 14, .h = 14 },
+        .padding = .{},
+        .border = .{},
+    });
+    line.deinit();
+}
+
+pub fn dot(src: std.builtin.SourceLocation, color: dvui.Color, size: f32) void {
+    var d = dvui.box(src, .{}, .{
+        .min_size_content = .{ .w = size, .h = size },
+        .background = true,
+        .color_fill = .{ .color = color },
+        .corners = .round(1000),
+        .margin = .{},
+        .padding = .{},
+        .border = .{},
+        .gravity_y = 0.5,
+    });
+    d.deinit();
+}
+
+pub fn iconTextButton(
+    src: std.builtin.SourceLocation,
+    label: []const u8,
+    icon: []const u8,
+    opts: dvui.Options,
+) bool {
+    var bw: dvui.ButtonWidget = undefined;
+    bw.init(src, .{}, opts);
+    bw.processEvents();
+    bw.drawBackground();
+
+    {
+        var row = dvui.box(src, .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .gravity_y = 0.5,
+        });
+        defer row.deinit();
+
+        dvui.icon(@src(), label, icon, .{}, .{
+            .min_size_content = .{ .w = 15, .h = 15 },
+            .color_text = opts.color_text,
+            .margin = .{},
+            .gravity_y = 0.5,
+        });
+        dvui.labelNoFmt(@src(), label, .{}, .{
+            .expand = .horizontal,
+            .font = opts.font orelse dvui.Font.theme(.body),
+            .color_text = opts.color_text,
+            .margin = .{ .x = 10 },
+            .gravity_y = 0.5,
+        });
+    }
+
+    const clicked = bw.clicked();
+    bw.drawFocus();
+    bw.deinit();
+    return clicked;
+}
+
+pub fn pulse(src: std.builtin.SourceLocation, key: []const u8, period_us: i32) f32 {
+    const id = dvui.parentGet().extendId(src, 0);
+    const seed: dvui.Animation = .{
+        .start_val = 0,
+        .end_val = 1,
+        .end_time = period_us,
+        .easing = dvui.easing.inOutSine,
+    };
+
+    if (dvui.animationGet(id, key)) |anim| {
+        var a = anim;
+        if (a.done()) {
+            a = seed;
+            a.start_time = anim.end_time;
+            a.end_time += anim.end_time;
+            dvui.animation(id, key, a);
+        }
+        return a.value();
+    }
+
+    dvui.animation(id, key, seed);
+    return 0;
+}
+
+/// Smooth 0 -> 1 -> 0 wave, safe to loop forever.
+pub fn wave(src: std.builtin.SourceLocation, key: []const u8, period_us: i32) f32 {
+    const t = pulse(src, key, period_us);
+    return 0.5 - 0.5 * @cos(t * 2.0 * std.math.pi);
+}
+
+pub fn formatElapsed(buffer: []u8, elapsed_ms: i64) []const u8 {
+    const safe_ms = @max(elapsed_ms, 0);
+    const total_seconds: i64 = @divFloor(safe_ms, 1000);
+    const minutes = @min(@divFloor(total_seconds, 60), 99);
+    const seconds = @mod(total_seconds, 60);
+    return std.fmt.bufPrint(buffer, "{d}{d}:{d}{d}", .{
+        @divTrunc(minutes, 10),
+        @mod(minutes, 10),
+        @divTrunc(seconds, 10),
+        @mod(seconds, 10),
+    }) catch "--:--";
+}
+
+pub fn statTile(
+    src: std.builtin.SourceLocation,
+    label: []const u8,
+    value_text: []const u8,
+    value_color: dvui.Color,
+    margin_right: f32,
+) void {
+    var tile = dvui.box(src, .{ .dir = .vertical }, .{
+        .expand = .horizontal,
+        .background = true,
+        .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
+        .border = .all(1),
+        .color_border = .{ .color = dvui.Color.white.opacity(0.08) },
+        .corners = .round(12),
+        .padding = .{ .x = 14, .y = 8, .w = 14, .h = 8 },
+        .margin = .{ .w = margin_right },
+    });
+    defer tile.deinit();
+
+    dvui.labelNoFmt(@src(), label, .{}, .{
+        .font = smallFont(),
+        .color_text = .{ .color = dvui.Color.white.opacity(0.62) },
+        .margin = .{},
+    });
+    dvui.labelNoFmt(@src(), value_text, .{}, .{
+        .font = dvui.Font.theme(.title).withSize(19).withWeight(.bold),
+        .color_text = .{ .color = value_color },
+        .margin = .{ .y = 1 },
+    });
+}

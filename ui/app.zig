@@ -1,0 +1,84 @@
+const std = @import("std");
+const dvui = @import("dvui");
+const theme = @import("theme.zig");
+const st_mod = @import("state.zig");
+const shell = @import("views/shell.zig");
+const presets_view = @import("views/presets.zig");
+const run_view = @import("views/run.zig");
+
+var app_state: ?*st_mod.State = null;
+
+pub const dvui_app: dvui.App = .{
+    .config = .{
+        .options = .{
+            .size = .{ .w = 1240.0, .h = 740.0 },
+            .min_size = .{ .w = 1180.0, .h = 720.0 },
+            .org = "sorter",
+            .app = "sorter",
+            .title = "Sorter · 文件分类器",
+        },
+    },
+    .initFn = appInit,
+    .frameFn = appFrame,
+    .deinitFn = appDeinit,
+};
+
+pub const main = dvui.App.main;
+pub const panic = dvui.App.panic;
+pub const std_options: std.Options = .{
+    .logFn = dvui.App.logFn,
+};
+
+pub fn appInit(win: *dvui.Window) !void {
+    win.themeSet(theme.build(win));
+
+    const state = try st_mod.State.init(win.gpa, dvui.io);
+    app_state = state;
+}
+
+pub fn appDeinit(win: *dvui.Window) void {
+    _ = win;
+    if (app_state) |state| {
+        state.deinit();
+        app_state = null;
+    }
+}
+
+pub fn appFrame() !dvui.App.Result {
+    const state = app_state orelse return .close;
+    state.update();
+
+    var root = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .expand = .both,
+        .background = true,
+        .color_fill = .{ .color = theme.colors.bg },
+    });
+    defer root.deinit();
+
+    shell.drawSidebar(state);
+
+    var content = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .expand = .both,
+        .padding = .{ .x = 30, .y = 22, .w = 30, .h = 20 },
+    });
+    defer content.deinit();
+
+    shell.drawHeader(state);
+
+    var page_anim = dvui.animate(@src(), .{
+        .kind = .alpha,
+        .duration = 220_000,
+        .easing = dvui.easing.outCubic,
+    }, .{
+        .id_extra = state.page_serial,
+        .expand = .both,
+    });
+    defer page_anim.deinit();
+
+    switch (state.page) {
+        .presets => presets_view.draw(state),
+        .run => run_view.draw(state),
+    }
+
+    return .ok;
+}

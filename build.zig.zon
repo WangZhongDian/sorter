@@ -1,0 +1,13 @@
+.{
+    .name = .sorter,
+    .version = "0.0.1",
+    .dependencies = .{
+        .dvui = .{
+            .url = "git+https://github.com/david-vanderson/dvui?ref=main#83ffb66b8fe56aa3599bd4d2b085114a43f42d5a",
+            .hash = "dvui-0.6.0-dev-AQFJmQ3KAwH8_NtxjgPBy-cNP9tP51n1S1_oDba47qo0",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0x13591939cc02901a,
+}

@@ -1,0 +1,188 @@
+# sorter
+
+Zig 版文件分类器。核心逻辑位于 `sorter/` 下，作为库供 UI 和 CLI 共用；`ui/` 是基于 dvui 的桌面界面。
+
+## 功能
+
+- 扫描工作目录，按文件名中的编号把文件移动到不同子目录
+- 规则区间为闭区间，多个规则重叠时第一条匹配的规则生效
+- 轮询监听（默认 1 秒），也可以只扫描一次
+- 预设管理：创建、读取、更新、重命名、删除、列出预设
+- 预设默认保存在用户配置目录，支持环境变量覆盖
+
+## 配置格式
+
+与原来的 Go 配置兼容，`config` 数组也可以写成 `rules`：
+
+```json
+{
+  "work_dir": "in",
+  "save_dir": "out",
+  "prefix": "nv20",
+  "suffix": ".png",
+  "config": [
+    { "directory": "攻击", "start": 0, "end": 10 },
+    { "directory": "死亡", "start": 11, "end": 20 }
+  ]
+}
+```
+
+文件名匹配规则：
+
+1. 以 `prefix` 开头；
+2. 紧接着是一段 ASCII 数字；
+3. 如果 `suffix` 非空，文件名必须以 `suffix` 结尾；
+4. 数字落在某条规则的 `[start, end]` 内；
+5. 移动到 `<save_dir>/<directory>/<原文件名>`。
+
+例如 `nv20012.png` 会匹配数字 `12`。原来的 Go 代码读取了 `suffix` 但没使用，本实现按配置意图真正启用了它。
+
+规则里的 `Start` / `End`（首字母大写）也能读取，用来兼容原有配置文件；写回时统一使用小写 `start` / `end`。
+
+## 预设
+
+预设就是一份命名后的配置文件，保存为：
+
+```
+<preset-dir>/<name>.json
+```
+
+默认预设目录：
+
+| 平台 | 目录 |
+| --- | --- |
+| Linux/BSD | `$XDG_CONFIG_HOME/sorter/presets`，否则 `~/.config/sorter/presets` |
+| macOS | `~/Library/Application Support/sorter/presets` |
+| Windows | `%APPDATA%\sorter\presets`，否则 `%LOCALAPPDATA%\sorter\presets` 或 `%USERPROFILE%\AppData\Roaming\sorter\presets` |
+
+设置 `SORTER_PRESET_DIR` 可以覆盖默认目录，测试和开发时很方便。
+
+预设名允许中文和空格，但不能包含路径分隔符、控制字符、`:`、`*`、`?` 等平台保留字符，也不能是隐藏文件名（`.` 开头）。传入 `foo.json` 会自动规范成 `foo`。
+
+## 库用法
+
+`build.zig` 已经把 `sorter` 模块暴露给 UI 和 CLI。UI 接入时可从 `dvui.App.main_init` 取得 `io`、`gpa` 和 `environ_map`。常用 API：
+
+```zig
+const sorter = @import("sorter");
+
+// 从 JSON 读取配置
+var config = try sorter.Config.load(allocator, io, "config.json");
+defer config.deinit();
+
+// 只扫描一次
+const stats = try sorter.sortOnce(allocator, io, &config, .{});
+std.log.info("moved {d} files", .{stats.moved});
+
+// 持续监听（阻塞，建议放在工作线程）
+var stop = std.atomic.Value(bool).init(false);
+_ = try sorter.watch(allocator, io, &config, .{
+    .interval = sorter.default_interval,
+    .stop = &stop,
+});
+```
+
+监听时可以通过 `SortObserver` 拿到移动/失败事件，路径只在回调期间有效：
+
+```zig
+const observer: sorter.SortObserver = .{
+    .context = ctx,
+    .callback = onEvent,
+};
+```
+
+预设管理。新建配置也可以直接调用 `Config.fromSpec`，适合 UI 表单：
+
+```zig
+var draft = try sorter.Config.fromSpec(allocator, .{
+    .work_dir = "in",
+    .save_dir = "out",
+    .prefix = "nv20",
+    .suffix = ".png",
+    .rules = &.{
+        .{ .directory = "攻击", .start = 0, .end = 10 },
+    },
+});
+defer draft.deinit();
+
+var store = try sorter.PresetStore.initDefault(allocator, io, init.environ_map);
+defer store.deinit();
+
+// 创建（已存在时返回 error.PresetAlreadyExists）
+try store.create("默认预设", &config);
+
+// 更新（存在则覆盖）
+try store.save("默认预设", &config);
+
+// 读取
+var loaded = try store.load("默认预设");
+defer loaded.deinit();
+
+// 列出（调用方负责释放）
+const names = try store.list(allocator);
+defer sorter.PresetStore.freeNames(allocator, names);
+
+// 重命名、删除
+try store.rename("默认预设", "正式");
+try store.delete("正式");
+```
+
+也可以直接指定预设目录：`PresetStore.init(allocator, io, "/path/to/presets")`。
+
+## CLI
+
+没有 UI 时可以用 CLI 验证功能（`zig build` 会同时生成 `sorter` 和 `sorter-cli`）：
+
+```bash
+# 扫描一次
+zig build run-cli -- run config.json --once
+
+# 持续监听（默认使用 config.json）
+zig build run-cli -- run
+
+# 预设
+zig build run-cli -- preset list
+zig build run-cli -- preset dir
+zig build run-cli -- preset create 默认 config.json
+zig build run-cli -- preset save 默认 config.json
+zig build run-cli -- preset show 默认
+zig build run-cli -- preset run 默认 --once
+zig build run-cli -- preset rename 默认 正式
+zig build run-cli -- preset delete 正式
+```
+
+## 开发
+
+```bash
+zig build          # 构建 UI + CLI
+zig build test     # 运行库测试
+zig build run      # 运行桌面 UI
+```
+
+## 行为说明
+
+- 目标目录不存在时会自动创建；`work_dir` 不存在会返回 `error.WorkDirNotFound`。
+- 同名目标文件存在时与 Go 的 `os.Rename` 一致，会被覆盖。
+- 监听函数是阻塞的，UI 接入时应放在工作线程，或者按 UI 帧率调用 `sortOnce`。
+- 配置校验会拒绝逃逸出 `save_dir` 的规则目录（例如 `../x` 或绝对路径）。
+
+## UI
+
+`ui/` 提供两个页面：
+
+- **预设管理**：新建、编辑、重命名、删除预设，编辑工作目录、输出目录、前缀、后缀和分类规则。
+- **运行**：选择预设后启动后台监听，实时显示扫描/移动/失败统计，并以日志形式展示每次扫描和文件移动；支持随时停止。
+
+UI 的监听线程会调用库的 `sortOnce`，每秒扫描一次；文件移动通过 `SortObserver` 实时推送到日志。界面使用自定义深色主题、圆角卡片、页面淡入、运行中的旋转指示器和流式进度条。
+
+代码结构：
+
+| 文件 | 作用 |
+| --- | --- |
+| `ui/app.zig` | 应用入口、窗口配置、页面切换动画 |
+| `ui/theme.zig` | 配色、圆角主题、中文字体加载 |
+| `ui/state.zig` | 预设编辑器状态、后台监听线程、统计与日志缓冲 |
+| `ui/components.zig` | 卡片、标签、图标按钮、脉冲动画、统计块等复用组件 |
+| `ui/views/shell.zig` | 侧边栏与页头 |
+| `ui/views/presets.zig` | 预设管理页 |
+| `ui/views/run.zig` | 运行页、实时统计与日志控制台 |
