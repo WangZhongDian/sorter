@@ -435,6 +435,9 @@ fn field(
         .color_border = .{ .color = theme.colors.border },
     }, keep_tail);
     const changed = te.text_changed;
+    if (keep_tail) {
+        comp.pathTooltip(@src(), te.data().borderRectScale().r, te.textGet());
+    }
     te.deinit();
     return changed;
 }
@@ -583,6 +586,7 @@ fn drawOutputDirs(state: *st_mod.State) void {
             .font = dvui.Font.theme(.body),
         }, true);
         const changed = te.text_changed;
+        comp.pathTooltip(@src(), te.data().borderRectScale().r, dir.items);
         te.deinit();
         if (changed) state.editor.dirty = true;
 

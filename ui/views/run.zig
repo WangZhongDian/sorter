@@ -330,6 +330,48 @@ fn drawSummary(
     }
 }
 
+/// Output-directory dropdown.  The closed button keeps the *end* of the path
+/// visible (that is the part users recognize), while the open menu lists the
+/// full paths and hovering the button shows the full path as a tooltip.
+fn outputDropdown(
+    outputs: []const []const u8,
+    selected: usize,
+    width: f32,
+) ?usize {
+    if (outputs.len == 0) return null;
+
+    const current = @min(selected, outputs.len - 1);
+    const font = dvui.Font.theme(.body);
+    var label: []const u8 = outputs[current];
+    if (dvui.currentWindow().arena().alloc(u8, label.len + "…".len)) |buf| {
+        label = comp.shortenPathTail(buf, label, width - 44, font);
+    } else |_| {}
+
+    var dd: dvui.DropdownWidget = undefined;
+    dd.init(@src(), .{ .selected_index = current, .label = label }, .{
+        .min_size_content = .{ .w = width },
+        .max_size_content = .width(width),
+        .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
+        .margin = .{},
+        .corners = .round(10),
+        .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
+        .color_border = .{ .color = theme.colors.border },
+        .border = .all(1),
+        .font = font,
+    });
+    defer dd.deinit();
+
+    var chosen: ?usize = null;
+    if (dd.dropped()) {
+        for (outputs, 0..) |output, index| {
+            if (dd.addChoiceLabel(output)) chosen = index;
+        }
+    } else {
+        comp.pathTooltip(@src(), dd.data().borderRectScale().r, outputs[current]);
+    }
+    return chosen;
+}
+
 fn drawOutputPicker(state: *st_mod.State, run: *st_mod.RunInstance) void {
     const outputs = run.output_dirs.items;
     if (outputs.len == 0) return;
@@ -341,28 +383,10 @@ fn drawOutputPicker(state: *st_mod.State, run: *st_mod.RunInstance) void {
         .gravity_y = 0.5,
     });
 
-    if (dvui.currentWindow().arena().alloc([]const u8, outputs.len)) |entries| {
-        for (outputs, 0..) |output, index| {
-            entries[index] = output;
-            if (dvui.currentWindow().arena().alloc(u8, 34)) |buf| {
-                entries[index] = comp.shortenPath(buf, output, 34);
-            } else |_| {}
-        }
-
-        var output_selected = @min(run.selected_output, outputs.len - 1);
-        const output_changed = dvui.dropdown(@src(), entries, .{ .choice = &output_selected }, .{}, .{
-            .min_size_content = .{ .w = 280 },
-            .max_size_content = .width(280),
-            .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
-            .margin = .{},
-            .corners = .round(10),
-            .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
-            .color_border = .{ .color = theme.colors.border },
-            .border = .all(1),
-            .font = dvui.Font.theme(.body),
-        });
-        if (output_changed) state.setRunOutput(output_selected);
-    } else |_| {}
+    const output_selected = @min(run.selected_output, outputs.len - 1);
+    if (outputDropdown(outputs, output_selected, 280)) |index| {
+        state.setRunOutput(index);
+    }
 
     if (outputs.len > 1) {
         if (dvui.buttonIcon(@src(), "切换到下一个输出目录", dvui.entypo.cycle, .{}, .{}, .{
@@ -456,28 +480,10 @@ fn drawLauncherControls(
             .gravity_y = 0.5,
         });
 
-        if (dvui.currentWindow().arena().alloc([]const u8, outputs.len)) |entries| {
-            for (outputs, 0..) |output, index| {
-                entries[index] = output;
-                if (dvui.currentWindow().arena().alloc(u8, 30)) |buf| {
-                    entries[index] = comp.shortenPath(buf, output, 30);
-                } else |_| {}
-            }
-
-            var output_selected = @min(state.pending.selected_output, outputs.len - 1);
-            const output_changed = dvui.dropdown(@src(), entries, .{ .choice = &output_selected }, .{}, .{
-                .min_size_content = .{ .w = 170 },
-                .max_size_content = .width(170),
-                .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
-                .margin = .{},
-                .corners = .round(10),
-                .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
-                .color_border = .{ .color = theme.colors.border },
-                .border = .all(1),
-                .font = dvui.Font.theme(.body),
-            });
-            if (output_changed) state.setPendingOutput(output_selected);
-        } else |_| {}
+        const output_selected = @min(state.pending.selected_output, outputs.len - 1);
+        if (outputDropdown(outputs, output_selected, 170)) |index| {
+            state.setPendingOutput(index);
+        }
 
         if (outputs.len > 1) {
             if (dvui.buttonIcon(@src(), "切换到下一个输出目录", dvui.entypo.cycle, .{}, .{}, .{

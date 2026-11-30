@@ -183,6 +183,128 @@ pub fn formatElapsed(buffer: []u8, elapsed_ms: i64) []const u8 {
     }) catch "--:--";
 }
 
+/// Shorten a path so it fits `max_width` logical pixels while keeping its
+/// tail.  The beginning of the path is dropped and replaced with an ellipsis,
+/// so the leaf folder/file name always stays visible.
+///
+/// `buffer` must be at least `path.len + 3` bytes long.  The returned slice
+/// points into `buffer` when shortening happened.
+pub fn shortenPathTail(buffer: []u8, path: []const u8, max_width: f32, font: dvui.Font) []const u8 {
+    if (path.len == 0) return path;
+    if (font.textSize(path).w <= max_width) return path;
+
+    const ellipsis = "…";
+    const ellipsis_width = font.textSize(ellipsis).w;
+    const min_buffer = ellipsis.len + 1;
+    if (buffer.len < min_buffer or max_width <= ellipsis_width) return lastCodepoint(path);
+
+    // Walk backwards through UTF-8 code points and keep the longest suffix
+    // that still fits.  Measuring the real font (instead of using a byte
+    // budget) keeps CJK and ASCII paths equally readable.
+    var start = path.len;
+    var best = path.len;
+    while (start > 0) {
+        start -= 1;
+        while (start > 0 and (path[start] & 0xc0) == 0x80) start -= 1;
+        if (ellipsis_width + font.textSize(path[start..]).w > max_width) break;
+        best = start;
+    }
+
+    if (best == path.len) return lastCodepoint(path);
+
+    // Start at a nearby path separator when possible so we don't begin in
+    // the middle of a folder name.  Only a small jump is worth it; otherwise
+    // we would throw away a whole component for cosmetic reasons.
+    if (std.mem.indexOfAnyPos(u8, path, best, "\\/")) |separator| {
+        if (separator > best and separator - best <= 6) best = separator;
+    }
+
+    @memcpy(buffer[0..ellipsis.len], ellipsis);
+    @memcpy(buffer[ellipsis.len..][0 .. path.len - best], path[best..]);
+    return buffer[0 .. ellipsis.len + path.len - best];
+}
+
+fn lastCodepoint(path: []const u8) []const u8 {
+    var start = path.len - 1;
+    while (start > 0 and (path[start] & 0xc0) == 0x80) start -= 1;
+    return path[start..];
+}
+
+/// Copy `path` into `buffer`, inserting a line break before path components
+/// when a line would exceed `max_width` logical pixels.  The whole path is
+/// preserved, which is what the tooltip needs to show.
+///
+/// `buffer` must be at least `path.len * 2 + 1` bytes long.  The returned
+/// slice points into `buffer` when wrapping happened.
+pub fn wrapPath(buffer: []u8, path: []const u8, max_width: f32, font: dvui.Font) []const u8 {
+    if (path.len == 0) return path;
+    if (font.textSize(path).w <= max_width) return path;
+    if (buffer.len < path.len * 2 + 1) return path;
+
+    var out: usize = 0;
+    var line_start: usize = 0;
+    var segment_start: usize = 0;
+    var search_from: usize = 0;
+    while (true) {
+        const separator = std.mem.indexOfAnyPos(u8, path, search_from, "\\/") orelse path.len;
+        const fits = segment_start == line_start or
+            font.textSize(path[line_start..separator]).w <= max_width;
+
+        if (!fits) {
+            // Keep the current line and start a new one at this separator.
+            @memcpy(buffer[out..][0 .. segment_start - line_start], path[line_start..segment_start]);
+            out += segment_start - line_start;
+            buffer[out] = '\n';
+            out += 1;
+            line_start = segment_start;
+            continue;
+        }
+
+        if (separator == path.len) break;
+        segment_start = separator;
+        search_from = separator + 1;
+    }
+
+    @memcpy(buffer[out..][0 .. path.len - line_start], path[line_start..]);
+    out += path.len - line_start;
+    return buffer[0..out];
+}
+
+fn pathTooltipFont() dvui.Font {
+    return dvui.Font.theme(.mono).withSize(10);
+}
+
+/// Show the full path in a floating tooltip when the pointer hovers over
+/// `rect`.  Long paths are the reason the field shortens its content, so the
+/// tooltip is the place where the complete value stays available.
+pub fn pathTooltip(
+    src: std.builtin.SourceLocation,
+    rect: dvui.Rect.Physical,
+    path: []const u8,
+) void {
+    if (path.len == 0) return;
+
+    const arena = dvui.currentWindow().arena();
+    var text: []const u8 = path;
+    if (arena.alloc(u8, path.len * 2 + 1)) |buf| {
+        text = wrapPath(buf, path, 520, pathTooltipFont());
+    } else |_| {}
+
+    dvui.tooltip(src, .{
+        .active_rect = rect,
+        .position = .vertical,
+        .delay = 400_000,
+    }, "{s}", .{text}, .{
+        .font = pathTooltipFont(),
+        .color_fill = .{ .color = theme.colors.surface_alt },
+        .color_text = .{ .color = theme.colors.text },
+        .color_border = .{ .color = theme.colors.border },
+        .border = .all(1),
+        .corners = .round(8),
+        .padding = .{ .x = 9, .y = 6, .w = 9, .h = 6 },
+    });
+}
+
 /// Shorten a long path by replacing its middle with an ellipsis.  A small
 /// prefix and most of the suffix stay visible, which is the useful part when
 /// paths share long parent directories.
