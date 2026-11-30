@@ -2,10 +2,19 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
+const event_source = @import("event.zig");
 
 const log = std.log.scoped(.sorter);
 
 pub const default_interval: std.Io.Duration = .{ .nanoseconds = std.time.ns_per_s };
+pub const default_fallback_interval: std.Io.Duration = .{ .nanoseconds = 30 * std.time.ns_per_s };
+pub const default_event_debounce: std.Io.Duration = .{ .nanoseconds = 250 * std.time.ns_per_ms };
+pub const default_event_max_debounce: std.Io.Duration = .{ .nanoseconds = 2 * std.time.ns_per_s };
+
+const initial_retry_backoff_ns: i96 = 2 * std.time.ns_per_s;
+const max_retry_backoff_ns: i96 = 30 * std.time.ns_per_s;
+const event_wait_slice_ns: i96 = 250 * std.time.ns_per_ms;
+const poll_sleep_slice_ns: i96 = 50 * std.time.ns_per_ms;
 
 pub const Match = struct {
     number: i64,
@@ -189,8 +198,70 @@ pub fn sortOnce(
     return stats;
 }
 
+pub const WatchMode = enum {
+    /// Fixed-interval scans.  This is the default and matches the original
+    /// behavior.
+    poll,
+    /// Experimental system event based watching (Linux inotify / Windows
+    /// `ReadDirectoryChangesW`).  Falls back to polling when unavailable.
+    events,
+};
+
+pub const ScanReason = enum {
+    initial,
+    event,
+    fallback,
+    poll,
+    retry,
+};
+
+pub const ScanResult = union(enum) {
+    ok: Stats,
+    failed: anyerror,
+};
+
+pub const WatchStatus = enum {
+    poll,
+    events,
+    degraded,
+};
+
+/// Optional integration hooks.  The CLI ignores them; the UI uses them to
+/// update live statistics and to resolve the output directory for each scan.
+pub const WatchHooks = struct {
+    context: ?*anyopaque = null,
+    on_scan: ?*const fn (context: ?*anyopaque, reason: ScanReason, result: ScanResult) void = null,
+    save_dir: ?*const fn (context: ?*anyopaque) []const u8 = null,
+    on_status: ?*const fn (context: ?*anyopaque, status: WatchStatus, err: ?anyerror) void = null,
+
+    fn emitScan(self: WatchHooks, reason: ScanReason, result: ScanResult) void {
+        if (self.on_scan) |callback| callback(self.context, reason, result);
+    }
+
+    fn resolveSaveDir(self: WatchHooks, fallback: []const u8) []const u8 {
+        if (self.save_dir) |callback| {
+            const dir = callback(self.context);
+            if (dir.len > 0) return dir;
+        }
+        return fallback;
+    }
+
+    fn emitStatus(self: WatchHooks, status: WatchStatus, err: ?anyerror) void {
+        if (self.on_status) |callback| callback(self.context, status, err);
+    }
+};
+
 pub const WatchOptions = struct {
+    /// Defaults to fixed-interval polling while event watching is
+    /// experimental.
+    mode: WatchMode = .poll,
     interval: std.Io.Duration = default_interval,
+    /// Safety scan while event watching is active.
+    fallback_interval: std.Io.Duration = default_fallback_interval,
+    /// Wait for this much quiet time after a change before scanning.
+    debounce: std.Io.Duration = default_event_debounce,
+    /// Force a scan if changes never go quiet for this long.
+    max_debounce: std.Io.Duration = default_event_max_debounce,
     /// Optional flag checked between scans. Set it to `true` to stop.
     stop: ?*const std.atomic.Value(bool) = null,
     /// Stop after this many scans (useful for tests or one-shot jobs).
@@ -198,16 +269,28 @@ pub const WatchOptions = struct {
     observer: Observer = .{},
     /// Override `config.save_dir` for every scan.
     save_dir: ?[]const u8 = null,
+    hooks: WatchHooks = .{},
     log_scan_errors: bool = true,
+    /// `false` keeps retrying when the work directory does not exist yet.
+    strict_start: bool = true,
 };
 
 pub const WatchStats = struct {
     scans: usize = 0,
     failed_scans: usize = 0,
+    /// Successful scans triggered by a file-system event.
+    event_scans: usize = 0,
+    /// Successful fallback/overflow scans.
+    fallback_scans: usize = 0,
     total: Stats = .{},
 };
 
-/// Poll `config.work_dir` and sort new files until stopped.
+/// Watch `config.work_dir` and sort matching files until stopped.
+///
+/// `WatchMode.poll` keeps the original one-second polling behavior.
+/// `WatchMode.events` is experimental and only supported on Linux and
+/// Windows; it automatically falls back to polling when the event source is
+/// unavailable.
 ///
 /// This blocks the calling thread; run it on a worker thread when integrating
 /// with a UI.
@@ -218,53 +301,365 @@ pub fn watch(
     options: WatchOptions,
 ) !WatchStats {
     try config.validate();
-    try checkWorkDir(io, config.work_dir);
+    if (options.strict_start) try checkWorkDir(io, config.work_dir);
 
-    log.info("watching '{s}' (prefix '{s}', suffix '{s}')", .{
+    log.info("watching '{s}' (mode {s}, prefix '{s}', suffix '{s}')", .{
         config.work_dir,
+        @tagName(options.mode),
         config.prefix,
         config.suffix,
     });
     defer log.info("stopped watching '{s}'", .{config.work_dir});
 
-    var result: WatchStats = .{};
-    const max_scans = options.max_scans orelse std.math.maxInt(usize);
+    var runner = WatchRunner{
+        .allocator = allocator,
+        .io = io,
+        .config = config,
+        .options = options,
+        .max_scans = options.max_scans orelse std.math.maxInt(usize),
+    };
 
-    while (result.scans + result.failed_scans < max_scans) {
-        if (options.stop) |stop| {
-            if (stop.load(.acquire)) break;
-        }
-
-        const stats = sortOnce(allocator, io, config, .{
-            .observer = options.observer,
-            .save_dir = options.save_dir,
-        }) catch |err| switch (err) {
-            error.Canceled => break,
-            else => {
-                result.failed_scans += 1;
-                if (options.log_scan_errors) log.warn("scan failed: {t}", .{err});
-                if (result.scans + result.failed_scans >= max_scans) break;
-                if (!sleepInterval(io, options.interval)) break;
-                continue;
-            },
-        };
-
-        result.scans += 1;
-        result.total.add(stats);
-
-        if (result.scans + result.failed_scans >= max_scans) break;
-        if (options.stop) |stop| {
-            if (stop.load(.acquire)) break;
-        }
-        if (!sleepInterval(io, options.interval)) break;
-    }
-
-    return result;
+    return switch (options.mode) {
+        .poll => watchPoll(&runner),
+        .events => watchEvents(&runner),
+    };
 }
 
-fn sleepInterval(io: std.Io, interval: std.Io.Duration) bool {
-    if (interval.nanoseconds <= 0) return true;
-    std.Io.sleep(io, interval, .awake) catch return false;
+const ScanOutcome = enum {
+    scanned,
+    failed,
+    canceled,
+};
+
+const WatchRunner = struct {
+    allocator: Allocator,
+    io: std.Io,
+    config: *const Config,
+    options: WatchOptions,
+    result: WatchStats = .{},
+    max_scans: usize,
+
+    fn stopRequested(self: *const WatchRunner) bool {
+        if (self.options.stop) |stop| return stop.load(.acquire);
+        return false;
+    }
+
+    fn maxReached(self: *const WatchRunner) bool {
+        return self.result.scans + self.result.failed_scans >= self.max_scans;
+    }
+
+    fn attemptScan(self: *WatchRunner, reason: ScanReason) ScanOutcome {
+        const fallback_save_dir = self.options.save_dir orelse self.config.save_dir;
+        const save_dir = self.options.hooks.resolveSaveDir(fallback_save_dir);
+
+        const stats = sortOnce(self.allocator, self.io, self.config, .{
+            .observer = self.options.observer,
+            .save_dir = save_dir,
+        }) catch |err| {
+            if (err == error.Canceled) {
+                self.options.hooks.emitScan(reason, .{ .failed = err });
+                return .canceled;
+            }
+
+            self.result.failed_scans += 1;
+            if (self.options.log_scan_errors) log.warn("scan failed: {t}", .{err});
+            self.options.hooks.emitScan(reason, .{ .failed = err });
+            return .failed;
+        };
+
+        self.result.scans += 1;
+        self.result.total.add(stats);
+        switch (reason) {
+            .event => self.result.event_scans += 1,
+            .fallback => self.result.fallback_scans += 1,
+            else => {},
+        }
+        self.options.hooks.emitScan(reason, .{ .ok = stats });
+        return .scanned;
+    }
+};
+
+fn watchPoll(runner: *WatchRunner) WatchStats {
+    runner.options.hooks.emitStatus(.poll, null);
+
+    while (!runner.maxReached()) {
+        if (runner.stopRequested()) break;
+
+        const outcome = runner.attemptScan(.poll);
+        if (outcome == .canceled) break;
+        if (runner.maxReached()) break;
+        if (runner.stopRequested()) break;
+        if (!sleepInterval(runner.io, runner.options.interval, runner.options.stop)) break;
+    }
+
+    return runner.result;
+}
+
+fn watchEvents(runner: *WatchRunner) WatchStats {
+    var source: ?event_source.Source = null;
+    var effective_events = false;
+    var degraded = false;
+    var retry_backoff_ns: i96 = initial_retry_backoff_ns;
+    var retry_due: ?i96 = null;
+    var fallback_due: i96 = 0;
+    var scan_retry_due: ?i96 = null;
+    var dirty_since: ?i96 = null;
+    var last_event_ns: i96 = 0;
+    var poll_due: i96 = 0;
+
+    defer if (source) |*src| src.deinit(runner.allocator);
+
+    var now = clockNow(runner.io);
+
+    if (event_source.supported()) {
+        if (event_source.init(runner.allocator, runner.config.work_dir)) |src| {
+            source = src;
+            effective_events = true;
+            runner.options.hooks.emitStatus(.events, null);
+        } else |err| {
+            degraded = true;
+            log.warn("event watching unavailable ({t}); falling back to polling", .{err});
+            runner.options.hooks.emitStatus(.degraded, err);
+            retry_due = now + retry_backoff_ns;
+            retry_backoff_ns = @min(retry_backoff_ns * 2, max_retry_backoff_ns);
+        }
+    } else {
+        degraded = true;
+        log.info("event watching is not supported on this platform; using polling", .{});
+        runner.options.hooks.emitStatus(.degraded, error.UnsupportedPlatform);
+    }
+
+    if (runner.stopRequested() or runner.maxReached()) return runner.result;
+
+    var outcome = runner.attemptScan(.initial);
+    now = clockNow(runner.io);
+    if (outcome == .canceled) return runner.result;
+
+    fallback_due = now + runner.options.fallback_interval.nanoseconds;
+    poll_due = now + runner.options.interval.nanoseconds;
+    if (outcome == .failed and effective_events) {
+        scan_retry_due = now + runner.options.interval.nanoseconds;
+    }
+    if (runner.stopRequested() or runner.maxReached()) return runner.result;
+
+    while (true) {
+        if (runner.stopRequested() or runner.maxReached()) break;
+        now = clockNow(runner.io);
+
+        if (effective_events) {
+            // A previous scan failed; retry it before waiting for events.
+            if (scan_retry_due) |due| {
+                if (now >= due) {
+                    outcome = runner.attemptScan(.retry);
+                    now = clockNow(runner.io);
+                    dirty_since = null;
+                    if (outcome == .canceled) break;
+                    if (outcome == .failed) {
+                        scan_retry_due = now + runner.options.interval.nanoseconds;
+                    } else {
+                        scan_retry_due = null;
+                        fallback_due = now + runner.options.fallback_interval.nanoseconds;
+                    }
+                    if (runner.maxReached()) break;
+                    continue;
+                }
+            }
+
+            // Wait until the event stream has been quiet for `debounce`.
+            if (dirty_since) |since| {
+                if (eventScanDue(
+                    now,
+                    since,
+                    last_event_ns,
+                    runner.options.debounce.nanoseconds,
+                    runner.options.max_debounce.nanoseconds,
+                )) {
+                    outcome = runner.attemptScan(.event);
+                    now = clockNow(runner.io);
+                    dirty_since = null;
+                    fallback_due = now + runner.options.fallback_interval.nanoseconds;
+                    if (outcome == .canceled) break;
+                    if (outcome == .failed) {
+                        scan_retry_due = now + runner.options.interval.nanoseconds;
+                    } else {
+                        scan_retry_due = null;
+                    }
+                    if (runner.maxReached()) break;
+                    continue;
+                }
+            }
+
+            // Periodic safety scan.
+            if (now >= fallback_due) {
+                outcome = runner.attemptScan(.fallback);
+                now = clockNow(runner.io);
+                dirty_since = null;
+                fallback_due = now + runner.options.fallback_interval.nanoseconds;
+                if (outcome == .canceled) break;
+                if (outcome == .failed) {
+                    scan_retry_due = now + runner.options.interval.nanoseconds;
+                } else {
+                    scan_retry_due = null;
+                }
+                if (runner.maxReached()) break;
+                continue;
+            }
+
+            var wait_ns = fallback_due - now;
+            if (dirty_since) |since| {
+                wait_ns = @min(wait_ns, eventScanWait(
+                    now,
+                    since,
+                    last_event_ns,
+                    runner.options.debounce.nanoseconds,
+                    runner.options.max_debounce.nanoseconds,
+                ));
+            }
+            if (scan_retry_due) |due| wait_ns = @min(wait_ns, due - now);
+            wait_ns = @max(0, @min(wait_ns, event_wait_slice_ns));
+
+            const maybe_event = source.?.wait(wait_ns) catch |err| {
+                source.?.deinit(runner.allocator);
+                source = null;
+                effective_events = false;
+                dirty_since = null;
+
+                now = clockNow(runner.io);
+                retry_due = now + retry_backoff_ns;
+                retry_backoff_ns = @min(retry_backoff_ns * 2, max_retry_backoff_ns);
+                log.warn("event watching failed ({t}); falling back to polling", .{err});
+                if (!degraded) {
+                    degraded = true;
+                    runner.options.hooks.emitStatus(.degraded, err);
+                }
+
+                // Do not leave a gap while switching to polling.
+                outcome = runner.attemptScan(.fallback);
+                now = clockNow(runner.io);
+                fallback_due = now + runner.options.fallback_interval.nanoseconds;
+                poll_due = now + runner.options.interval.nanoseconds;
+                scan_retry_due = null;
+                if (outcome == .canceled) break;
+                if (runner.maxReached()) break;
+                continue;
+            };
+
+            if (maybe_event) |ev| {
+                now = clockNow(runner.io);
+                switch (ev) {
+                    .changed => {
+                        if (dirty_since == null) dirty_since = now;
+                        last_event_ns = now;
+                    },
+                    .overflow => {
+                        dirty_since = null;
+                        outcome = runner.attemptScan(.fallback);
+                        now = clockNow(runner.io);
+                        fallback_due = now + runner.options.fallback_interval.nanoseconds;
+                        if (outcome == .canceled) break;
+                        if (outcome == .failed) {
+                            scan_retry_due = now + runner.options.interval.nanoseconds;
+                        } else {
+                            scan_retry_due = null;
+                        }
+                        if (runner.maxReached()) break;
+                    },
+                }
+            }
+            continue;
+        }
+
+        // Event source unavailable: poll, and try to restore event watching
+        // with exponential backoff.
+        if (retry_due) |due| {
+            if (now >= due) {
+                if (event_source.init(runner.allocator, runner.config.work_dir)) |src| {
+                    source = src;
+                    effective_events = true;
+                    retry_due = null;
+                    retry_backoff_ns = initial_retry_backoff_ns;
+                    if (degraded) {
+                        degraded = false;
+                        log.info("event watching recovered", .{});
+                        runner.options.hooks.emitStatus(.events, null);
+                    }
+                    // Cover the small gap between the last poll and re-arming.
+                    fallback_due = now;
+                    continue;
+                } else |_| {
+                    retry_due = now + retry_backoff_ns;
+                    retry_backoff_ns = @min(retry_backoff_ns * 2, max_retry_backoff_ns);
+                }
+            }
+        }
+
+        if (now >= poll_due) {
+            outcome = runner.attemptScan(.retry);
+            now = clockNow(runner.io);
+            poll_due = now + runner.options.interval.nanoseconds;
+            if (outcome == .canceled) break;
+            if (runner.maxReached()) break;
+            continue;
+        }
+
+        var wait_ns = poll_due - now;
+        if (retry_due) |due| wait_ns = @min(wait_ns, due - now);
+        wait_ns = @max(0, @min(wait_ns, poll_sleep_slice_ns));
+        if (!sleepFor(runner.io, wait_ns)) break;
+    }
+
+    return runner.result;
+}
+
+fn eventScanDue(
+    now: i96,
+    dirty_since: i96,
+    last_event_ns: i96,
+    debounce_ns: i96,
+    max_debounce_ns: i96,
+) bool {
+    return now - last_event_ns >= debounce_ns or
+        now - dirty_since >= max_debounce_ns;
+}
+
+fn eventScanWait(
+    now: i96,
+    dirty_since: i96,
+    last_event_ns: i96,
+    debounce_ns: i96,
+    max_debounce_ns: i96,
+) i96 {
+    const quiet_wait = debounce_ns - (now - last_event_ns);
+    const force_wait = max_debounce_ns - (now - dirty_since);
+    return @max(0, @min(quiet_wait, force_wait));
+}
+
+fn clockNow(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn sleepFor(io: std.Io, duration_ns: i96) bool {
+    if (duration_ns <= 0) return true;
+    std.Io.sleep(io, .{ .nanoseconds = duration_ns }, .awake) catch return false;
+    return true;
+}
+
+/// Sleep in small chunks so a stop request is observed promptly even in
+/// polling mode.
+fn sleepInterval(
+    io: std.Io,
+    interval: std.Io.Duration,
+    stop: ?*const std.atomic.Value(bool),
+) bool {
+    var remaining = interval.nanoseconds;
+    while (remaining > 0) {
+        if (stop) |flag| {
+            if (flag.load(.acquire)) return false;
+        }
+        const chunk = @min(remaining, poll_sleep_slice_ns);
+        if (!sleepFor(io, chunk)) return false;
+        remaining -= chunk;
+    }
     return true;
 }
 
@@ -647,4 +1042,140 @@ test "watch honors a pre-set stop flag" {
 
     try std.testing.expectEqual(@as(usize, 0), result.scans);
     try tmp.tmp.dir.access(io, "work/nv20002.png", .{});
+}
+
+test "linux event source reports a closed file" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const test_support = @import("test_support.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = try test_support.TempDir.init(allocator);
+    defer tmp.deinit(allocator);
+
+    try tmp.tmp.dir.createDirPath(io, "work");
+    const work_dir = try tmp.join(allocator, &.{"work"});
+    defer allocator.free(work_dir);
+
+    var source = try event_source.init(allocator, work_dir);
+    defer source.deinit(allocator);
+
+    try tmp.tmp.dir.writeFile(io, .{ .sub_path = "work/nv20001.png", .data = "one" });
+
+    const changed = try source.wait(2 * std.time.ns_per_s);
+    try std.testing.expectEqual(event_source.Event.changed, changed.?);
+}
+
+test "event debounce waits for quiet but forces a slow stream" {
+    const debounce = default_event_debounce.nanoseconds;
+    const max_debounce = default_event_max_debounce.nanoseconds;
+
+    try std.testing.expect(!eventScanDue(0, 0, 0, debounce, max_debounce));
+    try std.testing.expect(eventScanDue(debounce, 0, 0, debounce, max_debounce));
+    try std.testing.expect(!eventScanDue(500 * std.time.ns_per_ms, 0, 400 * std.time.ns_per_ms, debounce, max_debounce));
+    try std.testing.expect(eventScanDue(max_debounce, 0, max_debounce - 10, debounce, max_debounce));
+    try std.testing.expectEqual(debounce, eventScanWait(0, 0, 0, debounce, max_debounce));
+}
+
+test "watch event mode still performs fallback scans" {
+    const test_support = @import("test_support.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = try test_support.TempDir.init(allocator);
+    defer tmp.deinit(allocator);
+
+    try tmp.tmp.dir.createDirPath(io, "work");
+    try tmp.tmp.dir.writeFile(io, .{ .sub_path = "work/nv20002.png", .data = "two" });
+
+    const work_dir = try tmp.join(allocator, &.{"work"});
+    defer allocator.free(work_dir);
+    const save_dir = try tmp.join(allocator, &.{"save"});
+    defer allocator.free(save_dir);
+
+    var config = try Config.fromSpec(allocator, .{
+        .work_dir = work_dir,
+        .save_dir = save_dir,
+        .prefix = "nv20",
+        .suffix = ".png",
+        .rules = &.{
+            .{ .directory = "attack", .start = 0, .end = 10 },
+        },
+    });
+    defer config.deinit();
+
+    const result = try watch(allocator, io, &config, .{
+        .mode = .events,
+        .interval = .{ .nanoseconds = 50 * std.time.ns_per_ms },
+        .fallback_interval = .{ .nanoseconds = 50 * std.time.ns_per_ms },
+        .debounce = .{ .nanoseconds = 10 * std.time.ns_per_ms },
+        .max_debounce = .{ .nanoseconds = 20 * std.time.ns_per_ms },
+        .max_scans = 2,
+    });
+
+    try std.testing.expect(result.scans >= 2);
+    try std.testing.expectEqual(@as(usize, 1), result.total.moved);
+    try tmp.tmp.dir.access(io, "save/attack/nv20002.png", .{});
+}
+
+test "event mode degrades to polling when the work directory is missing" {
+    const test_support = @import("test_support.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The event source is expected to fail in this test.
+    const previous_log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = previous_log_level;
+
+    var tmp = try test_support.TempDir.init(allocator);
+    defer tmp.deinit(allocator);
+
+    const work_dir = try tmp.join(allocator, &.{"missing"});
+    defer allocator.free(work_dir);
+    const save_dir = try tmp.join(allocator, &.{"save"});
+    defer allocator.free(save_dir);
+
+    var config = try Config.fromSpec(allocator, .{
+        .work_dir = work_dir,
+        .save_dir = save_dir,
+    });
+    defer config.deinit();
+
+    const Collector = struct {
+        status: ?WatchStatus = null,
+        failed: bool = false,
+
+        fn onStatus(context: ?*anyopaque, status: WatchStatus, _: ?anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.status = status;
+        }
+
+        fn onScan(context: ?*anyopaque, _: ScanReason, result: ScanResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            switch (result) {
+                .failed => self.failed = true,
+                .ok => {},
+            }
+        }
+    };
+
+    var collector: Collector = .{};
+    const result = try watch(allocator, io, &config, .{
+        .mode = .events,
+        .strict_start = false,
+        .max_scans = 1,
+        .log_scan_errors = false,
+        .hooks = .{
+            .context = &collector,
+            .on_status = Collector.onStatus,
+            .on_scan = Collector.onScan,
+        },
+    });
+
+    try std.testing.expectEqual(@as(usize, 1), result.failed_scans);
+    try std.testing.expect(collector.failed);
+    try std.testing.expectEqual(@as(?WatchStatus, .degraded), collector.status);
 }

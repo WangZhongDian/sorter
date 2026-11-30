@@ -6,6 +6,7 @@ test {
     _ = @import("config.zig");
     _ = @import("preset.zig");
     _ = @import("sorter.zig");
+    _ = @import("event.zig");
     _ = std;
 }
 

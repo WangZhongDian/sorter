@@ -7,18 +7,20 @@ const usage =
     \\sorter-cli - 文件分类器与预设管理
     \\
     \\用法:
-    \\  sorter-cli run [config.json] [--once]
+    \\  sorter-cli run [config.json] [--once] [--events|--poll]
     \\  sorter-cli preset list
     \\  sorter-cli preset dir
     \\  sorter-cli preset create <name> <config.json>
     \\  sorter-cli preset save <name> <config.json>
     \\  sorter-cli preset show <name>
-    \\  sorter-cli preset run <name> [--once]
+    \\  sorter-cli preset run <name> [--once] [--events|--poll]
     \\  sorter-cli preset rename <old-name> <new-name>
     \\  sorter-cli preset delete <name>
     \\
     \\选项:
     \\  --once    只扫描一次；默认持续监听（与原 Go 程序一致）
+    \\  --poll    使用每秒轮询（默认）
+    \\  --events  实验性：使用系统事件监听（Linux/Windows），失败时自动轮询
     \\
 ;
 
@@ -65,7 +67,7 @@ fn runConfigCommand(
     };
     defer config.deinit();
 
-    execute(init, allocator, &config, flags.once) catch |err| {
+    execute(init, allocator, &config, flags.once, flags.mode) catch |err| {
         printErr(init.io, allocator, "运行失败: {t}\n", .{err});
         std.process.exit(1);
     };
@@ -164,7 +166,7 @@ fn runPresetCommand(
         try writeOut(init.io, allocator, "已将预设 '{s}' 重命名为 '{s}'\n", .{ rest[0], rest[1] });
     } else if (std.mem.eql(u8, subcommand, "run")) {
         const flags = parseRunFlags(rest, null) catch {
-            printErr(init.io, allocator, "用法: sorter-cli preset run <name> [--once]\n", .{});
+            printErr(init.io, allocator, "用法: sorter-cli preset run <name> [--once] [--events|--poll]\n", .{});
             std.process.exit(2);
         };
 
@@ -174,7 +176,7 @@ fn runPresetCommand(
         };
         defer config.deinit();
 
-        execute(init, allocator, &config, flags.once) catch |err| {
+        execute(init, allocator, &config, flags.once, flags.mode) catch |err| {
             printErr(init.io, allocator, "运行失败: {t}\n", .{err});
             std.process.exit(1);
         };
@@ -188,17 +190,23 @@ fn runPresetCommand(
 const RunFlags = struct {
     target: []const u8,
     once: bool,
+    mode: sorter.WatchMode,
 };
 
 fn parseRunFlags(args: []const [:0]const u8, default_target: ?[]const u8) !RunFlags {
     var target: ?[]const u8 = null;
     var once = false;
+    var mode: sorter.WatchMode = .poll;
 
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--once")) {
             once = true;
         } else if (std.mem.eql(u8, arg, "--watch")) {
             once = false;
+        } else if (std.mem.eql(u8, arg, "--events")) {
+            mode = .events;
+        } else if (std.mem.eql(u8, arg, "--poll")) {
+            mode = .poll;
         } else if (target == null) {
             target = arg;
         } else {
@@ -209,6 +217,7 @@ fn parseRunFlags(args: []const [:0]const u8, default_target: ?[]const u8) !RunFl
     return .{
         .target = target orelse default_target orelse return error.MissingTarget,
         .once = once,
+        .mode = mode,
     };
 }
 
@@ -217,12 +226,13 @@ fn execute(
     allocator: Allocator,
     config: *const sorter.Config,
     once: bool,
+    mode: sorter.WatchMode,
 ) !void {
     if (once) {
         const stats = try sorter.sortOnce(allocator, init.io, config, .{});
         try printStats(init.io, allocator, stats);
     } else {
-        const stats = try sorter.watch(allocator, init.io, config, .{});
+        const stats = try sorter.watch(allocator, init.io, config, .{ .mode = mode });
         try printStats(init.io, allocator, stats.total);
     }
 }

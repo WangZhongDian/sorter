@@ -11,6 +11,7 @@ Zig 版文件分类器，常用于将blender的渲染结果分类到不同的文
 - 扫描工作目录，按文件名中的编号把文件移动到不同子目录
 - 规则区间为闭区间，多个规则重叠时第一条匹配的规则生效
 - 轮询监听（默认 1 秒），也可以只扫描一次
+- 实验性的事件监听：Linux 使用 inotify，Windows 使用 `ReadDirectoryChangesW`，并带兜底扫描和自动回退轮询
 - 预设管理：创建、读取、更新、重命名、删除、列出预设
 - 预设默认保存在用户配置目录，支持环境变量覆盖
 
@@ -84,8 +85,10 @@ const stats = try sorter.sortOnce(allocator, io, &config, .{});
 std.log.info("moved {d} files", .{stats.moved});
 
 // 持续监听（阻塞，建议放在工作线程）
+// 默认仍是每秒轮询；事件监听目前是实验性功能。
 var stop = std.atomic.Value(bool).init(false);
 _ = try sorter.watch(allocator, io, &config, .{
+    .mode = .poll, // 改成 .events 可启用事件监听
     .interval = sorter.default_interval,
     .stop = &stop,
 });
@@ -146,8 +149,14 @@ try store.delete("正式");
 # 扫描一次
 zig build run-cli -- run config.json --once
 
-# 持续监听（默认使用 config.json）
+# 持续监听（默认使用 config.json，每秒轮询）
 zig build run-cli -- run
+
+# 实验性事件监听（Linux/Windows；不可用时自动回退轮询）
+zig build run-cli -- run --events
+
+# 显式使用轮询
+zig build run-cli -- run --poll
 
 # 预设
 zig build run-cli -- preset list
@@ -156,6 +165,7 @@ zig build run-cli -- preset create 默认 config.json
 zig build run-cli -- preset save 默认 config.json
 zig build run-cli -- preset show 默认
 zig build run-cli -- preset run 默认 --once
+zig build run-cli -- preset run 默认 --events
 zig build run-cli -- preset rename 默认 正式
 zig build run-cli -- preset delete 正式
 ```
@@ -188,6 +198,10 @@ zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 - 目标目录不存在时会自动创建；`work_dir` 不存在会返回 `error.WorkDirNotFound`。
 - 同名目标文件存在时与 Go 的 `os.Rename` 一致，会被覆盖。
 - 监听函数是阻塞的，UI 接入时应放在工作线程，或者按 UI 帧率调用 `sortOnce`。
+- 默认监听模式是每秒轮询，行为与之前一致；事件监听是实验性功能，需要显式选择。
+- 事件监听只监听 `work_dir` 顶层：`sortOnce` 不处理子目录，所以不需要递归监听。
+- 事件模式会在事件静默约 250ms 后扫描一次，并每 30 秒做一次兜底扫描；事件队列溢出时会立即补一次扫描，监听失效时会立即扫描并降级为轮询。
+- 事件监听目前只支持 Linux 和 Windows；其他平台或监听失败时会自动回退到轮询。网络盘、虚拟机共享目录可能收不到事件，可手动选择“定时扫描”或依赖 30 秒兜底扫描。
 - 配置校验会拒绝逃逸出输出目录的规则目录（例如 `../x` 或绝对路径）。
 - 多个输出目录只是同一套规则的不同落点；切换输出目录不会改变工作目录、前缀、后缀或规则。
 
@@ -196,19 +210,21 @@ zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 `ui/` 提供两个页面：
 
 - **预设管理**：新建、从现有预设创建副本、编辑、重命名、删除预设，编辑工作目录、默认输出目录、其他输出目录、前缀、后缀和分类规则。
-- **运行**：同时运行多个监听实例，在侧边栏「运行」下方或运行页的实例列表中点击切换要管理的实例，也可以直接关闭实例；每个实例独立切换输出目录、独立显示扫描/移动/失败统计和日志。
+- **运行**：同时运行多个监听实例，在侧边栏「运行」下方或运行页的实例列表中点击切换要管理的实例，也可以直接关闭实例；每个实例独立选择监听方式、独立切换输出目录、独立显示扫描/移动/失败统计和日志。
 
 “创建副本”会使用当前编辑器里的内容生成一个新预设，原预设保持不变。副本名称默认为“原名 副本”，重复创建时依次使用“原名 副本 2”、“原名 副本 3”……
 
 多实例的规则：
 
-- 点击“开始运行”/“启动新实例”会新建一个实例，而不是替换当前实例；最多同时管理 6 个。
+- 点击“开始运行”/“启动实例”会新建一个实例，而不是替换当前实例；最多同时管理 6 个。
 - 每个实例拥有独立的预设快照、输出目录选择、统计和日志，互不影响。
 - 可以在运行中单独切换某个实例的输出目录；切换后该实例的下一次扫描使用新目录。
+- 启动栏的「监听」可以选择「事件监听」（实验性）或「定时扫描」；默认是「定时扫描」，监听方式在启动时快照到实例中。
+- 事件监听不可用时，运行页会显示「已降级为轮询」，日志中会给出原因；实例继续工作。
 - “停止运行”只停止实例，保留日志以便查看；实例行/侧边栏子项上的 × 会停止并关闭它。
 - 关闭当前实例后会自动切换到下一个实例。
 
-UI 的监听线程会调用库的 `sortOnce`，每秒扫描一次；文件移动通过 `SortObserver` 实时推送到日志。运行中切换输出目录后，下一次扫描就会使用新的目录。界面使用自定义深色主题、圆角卡片、页面淡入、运行中的旋转指示器和紧凑的实时统计。
+UI 的监听线程调用库的 `watch`：默认每秒轮询，选择事件监听时由库负责 inotify / `ReadDirectoryChangesW`、事件合并和兜底扫描。文件移动通过 `SortObserver` 实时推送到日志；运行中切换输出目录后，下一次扫描就会使用新的目录。界面使用自定义深色主题、圆角卡片、页面淡入、运行中的旋转指示器和紧凑的实时统计。
 
 ### 从旧版 Go 配置迁移
 
@@ -234,3 +250,7 @@ UI 的监听线程会调用库的 `sortOnce`，每秒扫描一次；文件移动
 | `ui/views/shell.zig` | 侧边栏（含运行实例子项）与页头 |
 | `ui/views/presets.zig` | 预设管理页 |
 | `ui/views/run.zig` | 运行页、多实例列表、实时统计与日志控制台 |
+| `sorter/sorter.zig` | 扫描、轮询/事件调度、统计与观察者 |
+| `sorter/event.zig` | 事件源接口与平台选择 |
+| `sorter/event_linux.zig` | Linux inotify 事件源 |
+| `sorter/event_windows.zig` | Windows `ReadDirectoryChangesW` 事件源 |

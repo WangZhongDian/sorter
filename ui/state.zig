@@ -102,6 +102,7 @@ const Shared = struct {
     logs: std.ArrayList(LogEntry) = .empty,
     total: sorter.SortStats = .{},
     scans: usize = 0,
+    degraded: bool = false,
     finished: bool = false,
 };
 
@@ -113,7 +114,7 @@ const RunContext = struct {
     stop: *std.atomic.Value(bool),
     output_choice: *std.atomic.Value(usize),
     started_ns: i96,
-    interval_ns: i96 = sorter.default_interval.nanoseconds,
+    mode: sorter.WatchMode,
 };
 
 pub const RunStatus = enum {
@@ -146,6 +147,8 @@ pub const RunInstance = struct {
     output_dirs: std.ArrayList([]u8) = .empty,
     selected_output: usize = 0,
     output_choice: std.atomic.Value(usize) = .init(0),
+    watch_mode: sorter.WatchMode = .poll,
+    degraded: bool = false,
     logs: std.ArrayList(LogEntry) = .empty,
     log_serial: u64 = 0,
     auto_scroll: bool = true,
@@ -211,6 +214,7 @@ pub const PendingRun = struct {
     preset_name: std.ArrayList(u8) = .empty,
     output_dirs: std.ArrayList([]u8) = .empty,
     selected_output: usize = 0,
+    watch_mode: sorter.WatchMode = .poll,
     summary_work: std.ArrayList(u8) = .empty,
     summary_save: std.ArrayList(u8) = .empty,
     summary_prefix: std.ArrayList(u8) = .empty,
@@ -802,6 +806,7 @@ pub const State = struct {
             name,
             &config,
             self.pending.selected_output,
+            self.pending.watch_mode,
         );
         errdefer {
             run.deinit(self.gpa, self.io);
@@ -823,6 +828,7 @@ pub const State = struct {
             .stop = &run.stop,
             .output_choice = &run.output_choice,
             .started_ns = std.Io.Clock.real.now(self.io).nanoseconds,
+            .mode = run.watch_mode,
         };
         // The worker now owns the configuration.
         config_moved = true;
@@ -888,6 +894,7 @@ pub const State = struct {
         shared.logs.clearRetainingCapacity();
         run.stats = shared.total;
         run.scans = shared.scans;
+        run.degraded = shared.degraded;
         const finished = shared.finished;
         shared.mutex.unlock(self.io);
 
@@ -937,10 +944,11 @@ fn createRunInstance(
     name: []const u8,
     config: *const sorter.Config,
     preferred_output: usize,
+    watch_mode: sorter.WatchMode,
 ) !*RunInstance {
     const run = try gpa.create(RunInstance);
     errdefer gpa.destroy(run);
-    run.* = .{ .id = id };
+    run.* = .{ .id = id, .watch_mode = watch_mode };
     errdefer run.deinit(gpa, io);
 
     try run.preset_name.appendSlice(gpa, name);
@@ -977,34 +985,87 @@ fn workerMain(ctx: *RunContext) void {
         gpa.destroy(ctx);
     }
 
-    pushLog(ctx, .info, "开始监听「{s}」", .{ctx.config.work_dir});
+    pushLog(ctx, .info, "开始监听「{s}」 · {s}", .{
+        ctx.config.work_dir,
+        watchModeLabel(ctx.mode),
+    });
 
-    var moved_total: usize = 0;
-
-    while (!ctx.stop.load(.acquire)) {
-        const output_index = ctx.output_choice.load(.acquire);
-        const save_dir = ctx.config.outputDir(output_index) orelse ctx.config.save_dir;
-        const stats = sorter.sortOnce(gpa, io, &ctx.config, .{
-            .observer = .{ .context = ctx, .callback = onSortEvent },
-            .save_dir = save_dir,
-        }) catch |err| {
-            pushLog(ctx, .err, "扫描失败：{s}", .{describeError(err)});
-            if (!sleepInterval(ctx)) break;
-            continue;
-        };
-
-        moved_total += stats.moved;
-        {
-            ctx.shared.mutex.lockUncancelable(io);
-            ctx.shared.total.add(stats);
-            ctx.shared.scans += 1;
-            ctx.shared.mutex.unlock(io);
-        }
-
-        if (!sleepInterval(ctx)) break;
+    if (sorter.watch(gpa, io, &ctx.config, .{
+        .mode = ctx.mode,
+        .stop = ctx.stop,
+        .observer = .{ .context = ctx, .callback = onSortEvent },
+        .hooks = .{
+            .context = ctx,
+            .on_scan = onScan,
+            .save_dir = currentSaveDir,
+            .on_status = onWatchStatus,
+        },
+        .strict_start = false,
+        .log_scan_errors = false,
+    })) |_| {} else |err| {
+        pushLog(ctx, .err, "监听失败：{s}", .{describeError(err)});
     }
 
+    var moved_total: usize = 0;
+    ctx.shared.mutex.lockUncancelable(io);
+    moved_total = ctx.shared.total.moved;
+    ctx.shared.mutex.unlock(io);
+
     pushLog(ctx, .info, "已停止运行，共移动 {d} 个文件", .{moved_total});
+}
+
+fn onScan(context: ?*anyopaque, reason: sorter.ScanReason, result: sorter.ScanResult) void {
+    const ctx: *RunContext = @ptrCast(@alignCast(context.?));
+    _ = reason;
+
+    switch (result) {
+        .ok => |stats| {
+            ctx.shared.mutex.lockUncancelable(ctx.io);
+            ctx.shared.total.add(stats);
+            ctx.shared.scans += 1;
+            ctx.shared.mutex.unlock(ctx.io);
+        },
+        .failed => |err| {
+            if (err == error.Canceled) return;
+            pushLog(ctx, .err, "扫描失败：{s}", .{describeError(err)});
+        },
+    }
+}
+
+fn currentSaveDir(context: ?*anyopaque) []const u8 {
+    const ctx: *RunContext = @ptrCast(@alignCast(context.?));
+    const output_index = ctx.output_choice.load(.acquire);
+    return ctx.config.outputDir(output_index) orelse ctx.config.save_dir;
+}
+
+fn onWatchStatus(context: ?*anyopaque, status: sorter.WatchStatus, err: ?anyerror) void {
+    const ctx: *RunContext = @ptrCast(@alignCast(context.?));
+
+    var was_degraded = false;
+    ctx.shared.mutex.lockUncancelable(ctx.io);
+    was_degraded = ctx.shared.degraded;
+    ctx.shared.degraded = status == .degraded;
+    ctx.shared.mutex.unlock(ctx.io);
+
+    switch (status) {
+        .degraded => {
+            if (!was_degraded) {
+                const reason = if (err) |e| describeError(e) else "未知原因";
+                pushLog(ctx, .warn, "事件监听不可用，已降级为定时扫描：{s}", .{reason});
+            }
+        },
+        .events => {
+            if (was_degraded) pushLog(ctx, .info, "事件监听已恢复", .{});
+        },
+        .poll => {},
+    }
+}
+
+fn watchModeLabel(mode: sorter.WatchMode) []const u8 {
+    return switch (mode) {
+        .poll => "定时扫描",
+        .events => "事件监听（实验）",
+    };
 }
 
 fn onSortEvent(context: ?*anyopaque, event: sorter.SortEvent) void {
@@ -1027,18 +1088,6 @@ fn onSortEvent(context: ?*anyopaque, event: sorter.SortEvent) void {
             });
         },
     }
-}
-
-fn sleepInterval(ctx: *RunContext) bool {
-    var remaining = ctx.interval_ns;
-    const chunk_max = 50 * std.time.ns_per_ms;
-    while (remaining > 0) {
-        if (ctx.stop.load(.acquire)) return false;
-        const chunk = @min(remaining, chunk_max);
-        std.Io.sleep(ctx.io, .{ .nanoseconds = chunk }, .awake) catch return false;
-        remaining -= chunk;
-    }
-    return true;
 }
 
 fn pushLog(ctx: *RunContext, level: LogLevel, comptime fmt: []const u8, args: anytype) void {
@@ -1090,6 +1139,14 @@ pub fn describeError(err: anyerror) []const u8 {
         error.NoPresetSelected => "请先选择一个预设",
         error.PresetNotFound => "预设不存在，请刷新列表",
         error.TooManyRuns => "同时管理的实例已达上限（6 个），请先关闭一个",
+        error.UnsupportedPlatform => "当前系统不支持事件监听",
+        error.WatchInitFailed => "无法启动事件监听",
+        error.WatchInvalid => "事件监听已失效",
+        error.WatchFailed => "事件监听读取失败",
+        error.WatchClosed => "事件监听已关闭",
+        error.WatchLimitReached => "系统监听数量已达上限",
+        error.SystemResources => "系统资源不足",
+        error.NotDir => "目录无效",
         error.AccessDenied => "没有访问权限",
         error.FileNotFound => "文件或目录不存在",
         error.IsDir => "请拖入 JSON 文件，而不是文件夹",

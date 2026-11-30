@@ -166,8 +166,14 @@ fn drawActiveHero(state: *st_mod.State, run: *st_mod.RunInstance) void {
 
                 if (running) {
                     _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 12 } });
-                    const scan_label = if (run.scans > 0) "每 1 秒扫描一次" else "正在启动";
-                    comp.pill(@src(), scan_label, dvui.Color.white.opacity(0.08), theme.colors.muted);
+                    const scan_label = if (run.scans == 0 and !run.degraded) "正在启动" else watchModeLabel(run);
+                    const scan_color = if (run.degraded)
+                        theme.colors.amber
+                    else if (run.watch_mode == .events)
+                        theme.colors.cyan
+                    else
+                        theme.colors.muted;
+                    comp.pill(@src(), scan_label, dvui.Color.white.opacity(0.08), scan_color);
                 }
 
                 {
@@ -440,8 +446,8 @@ fn drawLauncherControls(
             if (selected >= names.len) selected = 0;
 
             const changed = dvui.dropdown(@src(), entries, .{ .choice = &selected }, .{}, .{
-                .min_size_content = .{ .w = 170 },
-                .max_size_content = .width(170),
+                .min_size_content = .{ .w = 160 },
+                .max_size_content = .width(160),
                 .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
                 .margin = .{},
                 .corners = .round(10),
@@ -501,6 +507,37 @@ fn drawLauncherControls(
             })) {
                 state.setPendingOutput((state.pending.selected_output + 1) % outputs.len);
             }
+        }
+    }
+
+    {
+        _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 12 } });
+
+        dvui.labelNoFmt(@src(), "监听", .{}, .{
+            .font = comp.smallFont(),
+            .color_text = .{ .color = theme.colors.muted },
+            .margin = .{ .w = 8 },
+            .gravity_y = 0.5,
+        });
+
+        const mode_entries = [_][]const u8{ "事件监听", "定时扫描" };
+        var mode_choice: usize = switch (state.pending.watch_mode) {
+            .events => 0,
+            .poll => 1,
+        };
+        const mode_changed = dvui.dropdown(@src(), mode_entries[0..], .{ .choice = &mode_choice }, .{}, .{
+            .min_size_content = .{ .w = 100 },
+            .max_size_content = .width(100),
+            .padding = .{ .x = 11, .y = 8, .w = 11, .h = 8 },
+            .margin = .{},
+            .corners = .round(10),
+            .color_fill = .{ .color = dvui.Color.white.opacity(0.07) },
+            .color_border = .{ .color = theme.colors.border },
+            .border = .all(1),
+            .font = dvui.Font.theme(.body),
+        });
+        if (mode_changed) {
+            state.pending.watch_mode = if (mode_choice == 0) .events else .poll;
         }
     }
 
@@ -626,7 +663,7 @@ fn drawRuns(state: *st_mod.State) void {
         });
         defer launch.deinit();
 
-        drawLauncherControls(state, "新建运行", "启动新实例");
+        drawLauncherControls(state, "新建运行", "启动实例");
     }
 }
 
@@ -823,6 +860,13 @@ fn thinDivider() void {
 fn countText(buffer: []u8, value: f32) []const u8 {
     const count: u64 = @intFromFloat(@max(value, 0));
     return std.fmt.bufPrint(buffer, "{d}", .{count}) catch "0";
+}
+
+fn watchModeLabel(run: *const st_mod.RunInstance) []const u8 {
+    if (run.watch_mode == .events) {
+        return if (run.degraded) "已降级为轮询" else "事件监听";
+    }
+    return "每 1 秒扫描";
 }
 
 fn drawLogs(state: *st_mod.State) void {
